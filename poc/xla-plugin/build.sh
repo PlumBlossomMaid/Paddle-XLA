@@ -24,6 +24,7 @@ g++ -std=c++17 -O2 -shared -fPIC \
   "$HERE/kernels/relu_kernel.cc" \
   "$HERE/kernels/memcpy_kernel.cc" \
   "$HERE/engine/tpu_passes.cc" \
+  "$HERE/engine/engine_op.cc" \
   -o "$HERE/libpaddle-custom-tpu.so" \
   -DPXLA_DEFAULT_PJRT_LIB="\"$LIBTPU_DIR/libtpu.so\"" \
   -L"$PADDLE_LIB_DIR" -l:libpaddle.so \

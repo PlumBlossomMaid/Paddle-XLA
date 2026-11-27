@@ -491,3 +491,31 @@ equal op outputs (1)`——这是**预期**的：`builtin.group` 需要我们的
    生成一个 StableHLO module 并 `PjrtRuntime::Compile`；
 3. `graph_engine_execute`：把 `GetEngineValueToTensors()` 里的 `phi::DenseTensor*` 与
    PJRT buffer 对接（复用 `device_buffer.h` 的 `ToDevice`/`SetDevice`），一次 Execute。
+
+### 6. `custom_engine_op_lower` 已跑通（同日）
+
+补齐了第三段：`engine/engine_op.cc` 定义 `custom_engine.tpu_engine` op（注册进 Paddle 自带的
+`CustomEngineDialect`），并实现了 `tpu_replace_with_engine_op_pass`
+（`CombineOp → engine_op → SplitOp`，把 group 的 region 搬进 engine op）。
+
+关键坑：
+
+1. **op 名必须以 `custom_engine.` 开头**。Paddle 靠这个前缀识别"这是子图引擎 op、该走
+   `custom_engine_op_lower` 而不是找 kernel"。一开始叫 `tpu_engine.tpu_engine_op`，lower 根本不会被调用；
+2. `builtin.group` 的 result 是普通 `DenseTensorType`（不是 VectorType），replace pass 要分别处理；
+3. `OpInfoTuple` 在**全局命名空间**（`op_yaml_info.h` 里在 `namespace paddle` 之前声明），不是 `paddle::dialect::`。
+
+现在的链路（`FLAGS_enable_custom_engine` 三个 pass 全开）：
+
+```
+[tpu-engine] registered custom_engine.tpu_engine
+[tpu-engine] grouping 3 ops: pd_op.matmul pd_op.add pd_op.relu
+[tpu-engine] replaced group with custom_engine.tpu_engine (3 inputs, 1 outputs)
+[tpu-engine] lowered -> custom_engine.tpu_engine (1 inputs, 1 outputs)
+[tpu-engine] graph_engine_build not implemented yet (op custom_engine.tpu_engine)
+```
+
+lower 里 `ProcessBlock` 把内部 op 全部改写成了带 `AllocatedDenseTensorType` 的形态
+（输入变成 1 个 vector 输入，输出 1 个 vector 输出）——这正是 build 阶段要遍历的 region。
+
+**当前输出不可信**（build/execute 还是 stub，返回 C_FAILED），下一步就是这两个函数。
