@@ -1,6 +1,6 @@
 # Paddle-XLA
 
-**为 [PaddlePaddle](https://github.com/PaddlePaddle/Paddle) 提供 XLA / TPU 后端。目标对标 [torch-xla](https://github.com/pytorch/xla)。**
+**让 [PaddlePaddle](https://github.com/PaddlePaddle/Paddle) 通过 XLA 编译跑在 TPU 上——一个由 XLA/PJRT 驱动的设备后端，目标对标 [torch-xla](https://github.com/pytorch/xla)。**
 
 > 状态：🚧 **规划阶段（Planning）**
 >
@@ -12,7 +12,12 @@
 
 ## 这是什么
 
-Paddle-XLA 旨在让飞桨（PaddlePaddle）程序可以运行在 Google TPU 等 XLA 设备上。它参考 torch-xla 的定位：不是重新实现一个框架，而是为现有框架补上一个由 XLA 编译驱动的设备后端。
+Paddle-XLA 旨在让飞桨（PaddlePaddle）程序可以运行在 Google TPU 上。它参考 torch-xla 的定位：
+不是重新实现一个框架，而是为现有框架补上一个由 XLA 编译驱动的设备后端。
+
+"XLA" 和 "TPU" 是层次关系而不是并列选项：**XLA 是编译器（怎么算），TPU 是硬件（在哪算）**。
+TPU 的原生编程模型就是 XLA，没有 CUDA 那种可直接复用的手写 kernel 生态，所以"给 TPU 做后端"
+在实现上必然等于"接一个 XLA/PJRT 后端"。仓库名指技术路线，设备名（`tpu`）指硬件。
 
 ## 技术路线
 
