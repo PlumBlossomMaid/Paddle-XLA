@@ -52,7 +52,22 @@ def _library():
         _lib.pxla_set_matmul_precision.restype = ctypes.c_int
         _lib.pxla_get_matmul_precision.argtypes = []
         _lib.pxla_get_matmul_precision.restype = ctypes.c_char_p
+        _lib.pxla_device_memory_stats.argtypes = [
+            ctypes.POINTER(ctypes.c_longlong),
+            ctypes.POINTER(ctypes.c_longlong),
+        ]
+        _lib.pxla_device_memory_stats.restype = ctypes.c_int
     return _lib
+
+
+def memory_stats():
+    """Returns {"bytes_limit": HBM bytes, "bytes_in_use": ...} from PJRT."""
+    limit = ctypes.c_longlong(0)
+    in_use = ctypes.c_longlong(0)
+    if not _library().pxla_device_memory_stats(ctypes.byref(limit),
+                                               ctypes.byref(in_use)):
+        raise RuntimeError("backend does not report device memory stats")
+    return {"bytes_limit": limit.value, "bytes_in_use": in_use.value}
 
 
 def set_matmul_precision(name):

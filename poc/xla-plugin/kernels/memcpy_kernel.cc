@@ -13,6 +13,8 @@
 // limitations under the License.
 
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 #include "op_common.h"
@@ -36,6 +38,7 @@ void MemcpyD2HKernel(const phi::Context& dev_ctx,
   if (bytes == 0) {
     return;
   }
+  if (getenv("PXLA_DEBUG_COPY")) fprintf(stderr, "[tpu] memcpy_d2h %zu\n", bytes);
   pxla::ReadHost(x.data<uint8_t>(), out_data, bytes);
 }
 
@@ -49,6 +52,7 @@ void MemcpyH2DKernel(const phi::Context& dev_ctx,
   if (bytes == 0) {
     return;
   }
+  if (getenv("PXLA_DEBUG_COPY")) fprintf(stderr, "[tpu] memcpy_h2d %zu\n", bytes);
   pxla::WriteHost(dst, x.data<T>(), bytes);
 }
 
@@ -62,6 +66,7 @@ void MemcpyKernel(const phi::Context& dev_ctx,
   if (bytes == 0) {
     return;
   }
+  if (getenv("PXLA_DEBUG_COPY")) fprintf(stderr, "[tpu] memcpy_d2d %zu\n", bytes);
   std::vector<uint8_t> staging(bytes);
   pxla::ReadHost(x.data<uint8_t>(), staging.data(), bytes);
   pxla::WriteHost(dst, staging.data(), bytes);

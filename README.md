@@ -121,6 +121,7 @@ Paddle-XLA/
 cd poc/pjrt-native
 bash build.sh          # 自动定位 libtpu 并编译
 ./probe                # 期望输出 RESULT add: [11.0, 22.0, 33.0, 44.0]
+./meminfo              # 打印设备显存上限与占用（TPU HBM）
 ~~~
 
 最小插件加载验证：

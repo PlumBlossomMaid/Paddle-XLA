@@ -58,6 +58,10 @@ class PjrtRuntime {
 
   void Destroy(PJRT_Buffer* buffer);
 
+  // Device memory limits reported by the backend (TPU HBM). Returns false if
+  // the platform does not implement PJRT_Device_MemoryStats.
+  bool MemoryStats(int64_t* bytes_limit, int64_t* bytes_in_use) const;
+
  private:
   PjrtRuntime();
   void Init();

@@ -67,6 +67,12 @@ extern "C" {
 C_Status Init() {
   pxla::PjrtRuntime& runtime = pxla::PjrtRuntime::Get();
   std::cout << "[tpu] " << runtime.status() << std::endl;
+  int64_t limit = 0;
+  int64_t in_use = 0;
+  if (runtime.MemoryStats(&limit, &in_use)) {
+    std::cout << "[tpu] HBM " << (limit >> 20) << " MiB (in use "
+              << (in_use >> 20) << " MiB)" << std::endl;
+  }
   return C_SUCCESS;
 }
 
@@ -174,6 +180,9 @@ C_Status MemCpyD2D(const C_Device device,
                    void* dst,
                    const void* src,
                    size_t size) {
+  if (std::getenv("PXLA_DEBUG_COPY") != nullptr) {
+    std::cerr << "[tpu] interface memcpy_d2d " << size << std::endl;
+  }
   return Guard([&]() {
     std::vector<uint8_t> staging(size);
     pxla::ReadHost(src, staging.data(), size);
@@ -395,6 +404,17 @@ void InitPlugin(CustomRuntimeParams* params) {
   params->interface->profiler_start_tracing = ProfilerStart;
   params->interface->profiler_stop_tracing = ProfilerStop;
   params->interface->profiler_prepare_tracing = ProfilerPrepare;
+}
+
+int pxla_device_memory_stats(long long* bytes_limit, long long* bytes_in_use) {
+  int64_t limit = 0;
+  int64_t in_use = 0;
+  if (!pxla::PjrtRuntime::Get().MemoryStats(&limit, &in_use)) {
+    return 0;
+  }
+  *bytes_limit = limit;
+  *bytes_in_use = in_use;
+  return 1;
 }
 
 }  // extern "C"

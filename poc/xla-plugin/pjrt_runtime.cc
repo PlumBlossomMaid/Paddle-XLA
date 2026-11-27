@@ -237,6 +237,25 @@ PJRT_LoadedExecutable* PjrtRuntime::CompileLocked(const std::string& mlir) {
   return args.executable;
 }
 
+bool PjrtRuntime::MemoryStats(int64_t* bytes_limit,
+                              int64_t* bytes_in_use) const {
+  if (api_ == nullptr || device() == nullptr ||
+      api_->PJRT_Device_MemoryStats == nullptr) {
+    return false;
+  }
+  PJRT_Device_MemoryStats_Args args{};
+  args.struct_size = PJRT_Device_MemoryStats_Args_STRUCT_SIZE;
+  args.device = device();
+  if (api_->PJRT_Device_MemoryStats(&args) != nullptr) {
+    return false;
+  }
+  if (args.bytes_limit_is_set) {
+    *bytes_limit = args.bytes_limit;
+  }
+  *bytes_in_use = args.bytes_in_use;
+  return args.bytes_limit_is_set;
+}
+
 void PjrtRuntime::Destroy(PJRT_Buffer* buffer) {
   if (buffer == nullptr || api_ == nullptr ||
       api_->PJRT_Buffer_Destroy == nullptr) {

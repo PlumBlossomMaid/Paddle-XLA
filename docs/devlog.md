@@ -201,9 +201,15 @@ Custom Engine 把多个算子合成一次 Execute 来消除。
 
 - `GetDevicesCount` / `GetDevicesList` 读 PJRT 实际设备数（本机 1）；
 - `CreateStream` 修正为 `*stream = nullptr`；
-- `DeviceMemStats` 改为报告 TPU HBM（默认 16 GiB，可用 `PXLA_HBM_BYTES` 覆盖），
-  不再汇报主机内存；
-- `memcpy_d2d` 仍走 host 中转（原生 d2d 需要一次 identity HLO，留到后续）；
+- `DeviceMemStats` 改为报告 TPU HBM：查询 `PJRT_Device_MemoryStats` 的 `bytes_limit` /
+  `bytes_in_use`，查不到时退回 `PXLA_HBM_BYTES`（默认 16 GiB）。本机实测
+  **15.75 GiB（16,909,336,064 B）**，`in_use` 基线 26 KB；
+- 新增 `poc/pjrt-native/meminfo`：单独打印 `bytes_limit` / `bytes_in_use` / `pool_bytes` 等，
+  便于判断显存上限与占用；
+- Python 侧 `paddle_xla.memory_stats()` 返回同一组数字；
+- `memcpy_d2d` 仍走 host 中转。PJRT C API 没有 buffer 间拷贝接口（只有 Host↔Buffer），
+  设备内拷贝要发一次 identity HLO（例如 `add x, 0`）才能拿到新的 device buffer；
+  这是单卡内操作，与多卡无关——多卡才涉及 p2p / XCCL；
 - stream / event 接口仍是空实现（同步语义），多流与异步流水留到 Custom Engine 阶段。
 
 ### 下一步
