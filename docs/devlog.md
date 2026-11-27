@@ -459,3 +459,35 @@ MXU 吃不满；而 add/relu 基本就是 171 µs 的调度地板。这两点再
 3. `custom_engine_op_lower`：把 op 的类型改写成 `AllocatedDenseTensorType`、设置 kernel key；
 4. `graph_engine_build`：遍历 region 里的 PIR op → 生成 StableHLO（复用 `hlo.h` 的 emitter）；
 5. `graph_engine_execute`：指令的输入/输出 tensor ↔ PJRT buffer，一次 Execute。
+
+### 4. marker + extract 两个 pass 已打通（同日）
+
+`engine/tpu_passes.cc` 现在注册两个 pass：
+
+- `tpu_op_marker_pass`：给 `pd_op.add/multiply/subtract/relu/matmul` 打 `__l_tpu__`；
+- `tpu_sub_graph_extract_pass`：用 Paddle 自带的 `pir::DetectSubGraphs` + `pir::ReplaceWithGroupOp`
+  把连续标记的 op 收成一个 `builtin.group`（不用自己写圈图算法）。
+
+验证（`FLAGS_enable_custom_engine="tpu_op_marker_pass,tpu_sub_graph_extract_pass"`，
+`TPU_ENGINE_DEBUG=1`）：
+
+```
+[tpu-engine] marked 3 op(s)
+[tpu-engine] detected 1 group(s)
+[tpu-engine] grouping 3 ops: pd_op.matmul pd_op.add pd_op.relu
+(%3) = "builtin.group" [id:21] () {} : () -> tensor<4x8xf32>
+```
+
+执行到 `pd_op_to_kernel_pass` 报 `op [builtin.group] kernel output args (0) defs should
+equal op outputs (1)`——这是**预期**的：`builtin.group` 需要我们的 `custom_engine_op_lower`
+改写成本设备的 engine op。下一个断点非常明确。
+
+### 5. 下一步（lower / build / execute）
+
+1. `custom_engine_op_lower`：拿到 `C_CustomEngineLowerParams`（operation 即 `builtin.group`），
+   用 `map_op_pair` / `map_value_pair` 记录内部 op 与 value 的映射，重建一个带
+   `AllocatedDenseTensorType` 输出、带 `input_names`/`output_names` 属性的 engine op；
+2. `graph_engine_build`：从 instruction 的 `Operation()` 遍历 region，按 `hlo.h` 的 emitter
+   生成一个 StableHLO module 并 `PjrtRuntime::Compile`；
+3. `graph_engine_execute`：把 `GetEngineValueToTensors()` 里的 `phi::DenseTensor*` 与
+   PJRT buffer 对接（复用 `device_buffer.h` 的 `ToDevice`/`SetDevice`），一次 Execute。

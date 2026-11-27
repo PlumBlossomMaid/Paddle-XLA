@@ -12,15 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //
-// Custom Engine scaffolding: a translate pass registered from the plugin .so.
+// Translate passes for the TPU custom engine.
 //
-// Paddle picks this up via FLAGS_enable_custom_engine="tpu_op_marker_pass"
-// before running a static program. Landing this proves that passes registered
-// inside a custom-device plugin reach Paddle's global pass registry, which is
-// the prerequisite for the real marker/extract/lower pipeline.
+//   tpu_op_marker_pass        mark ops the engine can lower (static shape)
+//   tpu_sub_graph_extract_pass  group marked ops into pir::GroupOp
+//   tpu_replace_with_engine_op_pass  group -> tpu_engine_op (region kept)
+//
+// Enabled with:
+//   FLAGS_enable_custom_engine="tpu_op_marker_pass,tpu_sub_graph_extract_pass,tpu_replace_with_engine_op_pass"
 
+#include <cstdlib>
 #include <iostream>
+#include <string>
+#include <vector>
 
+#include "paddle/fluid/pir/transforms/sub_graph_detector.h"
+#include "paddle/pir/include/core/builtin_attribute.h"
 #include "paddle/pir/include/core/builtin_op.h"
 #include "paddle/pir/include/core/operation.h"
 #include "paddle/pir/include/pass/pass.h"
@@ -28,20 +35,87 @@
 
 namespace {
 
+constexpr char kCanRunTpuAttr[] = "__l_tpu__";
+
+bool DebugEnabled() {
+  static const bool enabled = std::getenv("TPU_ENGINE_DEBUG") != nullptr;
+  return enabled;
+}
+
+bool IsSupportedByTpu(const pir::Operation &op) {
+  if (op.HasAttribute(kCanRunTpuAttr) &&
+      op.attribute<pir::BoolAttribute>(kCanRunTpuAttr).data()) {
+    return true;
+  }
+  return false;
+}
+
+bool IsSupportedName(const std::string &name) {
+  return name == "pd_op.add" || name == "pd_op.multiply" ||
+         name == "pd_op.subtract" || name == "pd_op.relu" ||
+         name == "pd_op.matmul";
+}
+
 class TpuOpMarkerPass : public pir::Pass {
  public:
   TpuOpMarkerPass() : pir::Pass("tpu_op_marker_pass", /*opt_level=*/1) {}
 
+  void Run(pir::Operation *op) override {
+    auto module_op = op->dyn_cast<pir::ModuleOp>();
+    size_t marked = 0;
+    for (auto &inner : module_op.block()) {
+      if (IsSupportedName(inner.name())) {
+        inner.set_attribute(
+            kCanRunTpuAttr,
+            pir::BoolAttribute::get(pir::IrContext::Instance(), true));
+        ++marked;
+      }
+    }
+    if (DebugEnabled()) {
+      std::cout << "[tpu-engine] marked " << marked << " op(s)" << std::endl;
+    }
+  }
+
   bool CanApplyOn(pir::Operation *op) const override {
     return op->isa<pir::ModuleOp>() && op->num_regions() > 0;
   }
+};
+
+class TpuSubGraphExtractPass : public pir::Pass {
+ public:
+  TpuSubGraphExtractPass()
+      : pir::Pass("tpu_sub_graph_extract_pass", /*opt_level=*/2) {}
 
   void Run(pir::Operation *op) override {
-    std::cout << "[tpu-engine] tpu_op_marker_pass ran, ops in module region: "
-              << op->region(0).front().size() << std::endl;
+    auto module_op = op->dyn_cast<pir::ModuleOp>();
+    auto &block = module_op.block();
+    std::vector<pir::GroupOpsVec> groups =
+        pir::DetectSubGraphs(&block, IsSupportedByTpu);
+    if (DebugEnabled()) {
+      std::cout << "[tpu-engine] detected " << groups.size() << " group(s)"
+                << std::endl;
+    }
+    for (auto &group_ops : groups) {
+      if (group_ops.size() < 2) {
+        continue;  // one-op "groups" are not worth a custom engine call
+      }
+      if (DebugEnabled()) {
+        std::cout << "[tpu-engine] grouping " << group_ops.size() << " ops:";
+        for (auto *grouped : group_ops) {
+          std::cout << " " << grouped->name();
+        }
+        std::cout << std::endl;
+      }
+      pir::ReplaceWithGroupOp(&block, group_ops);
+    }
+  }
+
+  bool CanApplyOn(pir::Operation *op) const override {
+    return op->isa<pir::ModuleOp>() && op->num_regions() > 0;
   }
 };
 
 }  // namespace
 
 REGISTER_IR_PASS(tpu_op_marker_pass, TpuOpMarkerPass);
+REGISTER_IR_PASS(tpu_sub_graph_extract_pass, TpuSubGraphExtractPass);
