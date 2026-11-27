@@ -130,8 +130,80 @@ inline std::string BuildMatmul2D(int64_t m,
   return mlir;
 }
 
-inline std::vector<int64_t> DimsOf(const std::vector<int64_t>& dims) {
-  return dims;
+// NumPy-style right-aligned broadcast shape; false if the shapes are
+// incompatible.
+inline bool BroadcastShape(const std::vector<int64_t>& x,
+                           const std::vector<int64_t>& y,
+                           std::vector<int64_t>* out) {
+  const size_t rank = x.size() > y.size() ? x.size() : y.size();
+  out->assign(rank, 1);
+  for (size_t i = 0; i < rank; ++i) {
+    const int64_t xd = i + x.size() >= rank ? x[i + x.size() - rank] : 1;
+    const int64_t yd = i + y.size() >= rank ? y[i + y.size() - rank] : 1;
+    if (xd == yd) {
+      (*out)[i] = xd;
+    } else if (xd == 1) {
+      (*out)[i] = yd;
+    } else if (yd == 1) {
+      (*out)[i] = xd;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Elementwise binary op with NumPy broadcasting, expanded to
+// stablehlo.broadcast_in_dim.
+inline std::string BuildBroadcastBinary(const char* op,
+                                        const std::vector<int64_t>& out_dims,
+                                        const std::vector<int64_t>& x_dims,
+                                        const std::vector<int64_t>& y_dims,
+                                        const char* elem) {
+  const std::string out_type = TensorType(out_dims, elem);
+  std::string mlir = "module {\n  func.func @main(%arg0: " +
+                     TensorType(x_dims, elem) + ", %arg1: " +
+                     TensorType(y_dims, elem) + ") -> " + out_type + " {\n";
+
+  int value_id = 0;
+  auto broadcast = [&](const char* arg,
+                       const std::vector<int64_t>& dims) -> std::string {
+    if (dims == out_dims) {
+      return arg;
+    }
+    std::string axes;
+    const size_t offset = out_dims.size() - dims.size();
+    for (size_t i = 0; i < dims.size(); ++i) {
+      if (i != 0) {
+        axes += ", ";
+      }
+      axes += std::to_string(offset + i);
+    }
+    mlir += "    %" + std::to_string(value_id) + " = stablehlo.broadcast_in_dim " +
+            arg + ", dims = [" + axes + "] : (" + TensorType(dims, elem) +
+            ") -> " + out_type + "\n";
+    return "%" + std::to_string(value_id++);
+  };
+
+  const std::string lhs = broadcast("%arg0", x_dims);
+  const std::string rhs = broadcast("%arg1", y_dims);
+  mlir += "    %" + std::to_string(value_id) + " = stablehlo." + op + " " + lhs +
+          ", " + rhs + " : " + out_type + "\n";
+  mlir += "    return %" + std::to_string(value_id) + " : " + out_type +
+          "\n  }\n}\n";
+  return mlir;
+}
+
+// relu(x) = maximum(x, 0)
+inline std::string BuildRelu(const std::vector<int64_t>& dims,
+                             const char* elem) {
+  const std::string type = TensorType(dims, elem);
+  std::string mlir =
+      "module {\n  func.func @main(%arg0: " + type + ") -> " + type + " {\n";
+  mlir += "    %0 = stablehlo.constant dense<0.0> : " + type + "\n";
+  mlir += "    %1 = stablehlo.maximum %arg0, %0 : " + type + "\n";
+  mlir += "    return %1 : " + type + "\n  }\n}\n";
+  return mlir;
 }
 
 }  // namespace pxla

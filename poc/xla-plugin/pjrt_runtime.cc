@@ -17,6 +17,7 @@
 #include "device_buffer.h"
 
 #include <cstdio>
+#include <cstring>
 #include <cstdint>
 #include <vector>
 
@@ -155,7 +156,19 @@ PJRT_Buffer* PjrtRuntime::Upload(const void* data,
   return args.buffer;
 }
 
-void PjrtRuntime::Download(PJRT_Buffer* src, void* dst, size_t bytes) {
+void PjrtRuntime::Download(PJRT_Buffer* src,
+                           void* dst,
+                           size_t bytes,
+                           const std::vector<int64_t>& dims,
+                           PJRT_Buffer_Type type) {
+  // TODO(layout): libtpu returns a TILED device layout for some outputs (e.g.
+  // matmul when the tile shape is not trivial) and rejects a strided
+  // host_layout, so a raw copy is only correct when the device layout matches
+  // row-major. Square/large shapes happen to match; small non-square matmuls
+  // come back transposed. Fix by setting result_layout in
+  // CompileOptionsProto (or by un-tiling here with PJRT_Buffer_GetMemoryLayout).
+  (void)dims;
+  (void)type;
   PJRT_Buffer_ToHostBuffer_Args args{};
   args.struct_size = PJRT_Buffer_ToHostBuffer_Args_STRUCT_SIZE;
   args.src = src;
@@ -163,7 +176,6 @@ void PjrtRuntime::Download(PJRT_Buffer* src, void* dst, size_t bytes) {
   args.dst = dst;
   args.dst_size = bytes;
   Check(api_->PJRT_Buffer_ToHostBuffer(&args), "PJRT_Buffer_ToHostBuffer");
-
   if (args.event != nullptr) {
     PJRT_Event_Await_Args await{};
     await.struct_size = PJRT_Event_Await_Args_STRUCT_SIZE;

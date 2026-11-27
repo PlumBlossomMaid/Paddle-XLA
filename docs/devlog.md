@@ -230,3 +230,30 @@ Custom Engine 把多个算子合成一次 Execute 来消除。
 d2h/h2d 配对（记住最后一次下载的源指针 + 暂存指针，命中时改成设备内拷贝），属于后续优化。
 
 单卡即可完成设备内拷贝，不需要多卡；多卡才涉及 p2p / XCCL。
+
+### 新增算子与 MLP 验收（受阻于一个布局 bug）
+
+已加：`multiply`（含广播）、`relu`（`maximum(x, 0)`）、`add` 支持 NumPy 式广播
+（`stablehlo.broadcast_in_dim`）。用 8×16→32→4 的 MLP 前向做验收时，前两步
+（matmul + 广播 add + relu）都对，第二步 matmul 结果错。
+
+**根因是设备内存布局，不是算子**：
+
+- `PJRT_Buffer_ToHostBuffer` 在 `host_layout == nullptr` 时按**设备布局**原样拷回；
+- TPU 对部分 matmul 输出选择**转置/tiled 布局**（`PJRT_Buffer_GetMemoryLayout` 返回
+  `type = 0` 即 Tiled，本机实测）；
+- libtpu 明确拒绝带 strides 的 host_layout（`does not support host_layout with strides
+  for platform tpu`），所以无法在下载时直接要求行主序。
+
+表现：`[8,32] @ [32,4]` 返回 `[8,4]`，读出来是列主序——行和变成了行首；
+而方形/大尺寸（4096³）以及 elementwise 输出恰好是行主序，所以之前的测试全绿掩盖了它。
+
+修复方向（按优先级）：
+
+1. 在 `CompileOptionsProto.executable_build_options.result_layout` 里显式指定行主序
+   ShapeProto（minor_to_major = [rank-1, ..., 0]）；需要手写 protobuf 编码；
+2. 或者按 `GetMemoryLayout` 的 `tiled` 字段实现 tiled→row-major 的重排；
+3. 或者让 kernel 输出后再发一次 transpose（治标，且要知道编译器选了哪种布局）。
+
+当前代码保留原样下载并在 `pjrt_runtime.cc` 留了 TODO；`tests/test_ops.py` 仍全绿，
+MLP 验收脚本暂时不提交，等布局修好后再加回来。

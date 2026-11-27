@@ -21,10 +21,11 @@ void AddKernel(const phi::Context& dev_ctx,
                const phi::DenseTensor& x,
                const phi::DenseTensor& y,
                phi::DenseTensor* out) {
-  const std::vector<int64_t> dims = ShapeOf(x);
-  Require(ShapeOf(y) == dims,
-          "add: only equal shapes are supported, broadcasting is not "
-          "implemented yet");
+  const std::vector<int64_t> x_dims = ShapeOf(x);
+  const std::vector<int64_t> y_dims = ShapeOf(y);
+  std::vector<int64_t> out_dims;
+  Require(pxla::BroadcastShape(x_dims, y_dims, &out_dims),
+          "add: incompatible shapes");
 
   void* allocation = dev_ctx.template Alloc<T>(out);
   if (out->numel() == 0) {
@@ -32,7 +33,11 @@ void AddKernel(const phi::Context& dev_ctx,
   }
 
   constexpr PJRT_Buffer_Type kType = PjrtType<T>::kType;
-  const std::string mlir = pxla::BuildBinary("add", dims, pxla::ElemName(kType));
+  const char* elem = pxla::ElemName(kType);
+  const std::string mlir =
+      (x_dims == out_dims && y_dims == out_dims)
+          ? pxla::BuildBinary("add", out_dims, elem)
+          : pxla::BuildBroadcastBinary("add", out_dims, x_dims, y_dims, elem);
   PJRT_Buffer* result =
       pxla::PjrtRuntime::Get().Run(mlir, {DeviceOf<T>(x), DeviceOf<T>(y)});
   AdoptOutput<T>(allocation, result, *out);

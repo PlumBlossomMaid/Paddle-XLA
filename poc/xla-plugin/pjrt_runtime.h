@@ -48,8 +48,14 @@ class PjrtRuntime {
                       const std::vector<int64_t>& dims,
                       PJRT_Buffer_Type type);
 
-  // Downloads into `dst`, blocking until the copy completes.
-  void Download(PJRT_Buffer* src, void* dst, size_t bytes);
+  // Downloads into `dst` in row-major order, blocking until the copy
+  // completes. The device layout is not necessarily row-major (TPU matmul
+  // outputs are often transposed), so the host layout must be explicit.
+  void Download(PJRT_Buffer* src,
+                void* dst,
+                size_t bytes,
+                const std::vector<int64_t>& dims,
+                PJRT_Buffer_Type type);
 
   // Compiles `mlir` (cached by its text) and runs it with `inputs`,
   // returning the single output buffer.

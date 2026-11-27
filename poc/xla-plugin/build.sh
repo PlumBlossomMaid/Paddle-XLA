@@ -20,6 +20,8 @@ g++ -std=c++17 -O2 -shared -fPIC \
   "$HERE/runtime_tpu.cc" \
   "$HERE/kernels/add_kernel.cc" \
   "$HERE/kernels/matmul_kernel.cc" \
+  "$HERE/kernels/multiply_kernel.cc" \
+  "$HERE/kernels/relu_kernel.cc" \
   "$HERE/kernels/memcpy_kernel.cc" \
   -o "$HERE/libpaddle-custom-tpu.so" \
   -L"$PADDLE_LIB_DIR" -l:libpaddle.so \

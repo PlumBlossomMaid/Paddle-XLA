@@ -72,7 +72,7 @@ void EnsureHostLocked(const void* ptr, State* state) {
                     phi::errors::PreconditionNotMet(
                         "tpu: tensor has neither host nor device data"));
   PjrtRuntime::Get().Download(state->device, const_cast<void*>(ptr),
-                              state->device_bytes);
+                              state->device_bytes, state->dims, state->type);
   state->host_valid = true;
 }
 
