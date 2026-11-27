@@ -519,3 +519,21 @@ lower 里 `ProcessBlock` 把内部 op 全部改写成了带 `AllocatedDenseTenso
 （输入变成 1 个 vector 输入，输出 1 个 vector 输出）——这正是 build 阶段要遍历的 region。
 
 **当前输出不可信**（build/execute 还是 stub，返回 C_FAILED），下一步就是这两个函数。
+
+### 7. build / execute 尝试：卡在 vector 结果与指令输入映射（代码已回退）
+
+这一轮把 `graph_engine_build` / `graph_engine_execute` 写出来试了一遍，**未跑通，代码已回退到
+`custom_engine_op_lower` 可用、build/execute 仍是 stub 的状态**。已确认的事实：
+
+1. **lower 之后 region 里的 op 不是 `pd_op.*`**，而是 `pd_kernel.phi_kernel`，原始算子名在
+   `op_name` 属性里，且带尾下划线（`pd_op.add_`、`pd_op.relu_`）。build 里要
+   `op.attribute<pir::StrAttribute>("op_name").AsString()` 再去掉尾部 `_`。
+2. `AllocatedDenseTensorType` **没有** `dense_tensor_type()`；直接读 `.dims()` / `.dtype()`。
+3. 执行阶段报 `The op result index [0] must less than results size[0]`，
+   指令名是 `custom_engine.group_op`——说明 **engine op 的 vector 结果与
+   `CustomEngineInstruction` 的输入/输出映射对不上**。GCU 靠 `KernelContext`（CombineOp 的
+   vector 输入 + SplitOp 的输出）来对齐，我的实现是从 `GetEngineValueToTensors()` 拍平取的，
+   顺序/层级不对。
+
+下一步建议：照 GCU 的 `gcu_engine_compiler.cc`（538 行）里对 `kernel_ctx` 的处理方式重写
+execute 的输入输出映射，而不是自己猜 vector/标量层级。
