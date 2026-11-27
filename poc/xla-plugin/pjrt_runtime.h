@@ -58,9 +58,12 @@ class PjrtRuntime {
                 PJRT_Buffer_Type type);
 
   // Compiles `mlir` (cached by its text) and runs it with `inputs`,
-  // returning the single output buffer.
+  // returning the single output buffer. `out_dims`/`out_type` are used to
+  // request a row-major result layout, so downloads can be read directly.
   PJRT_Buffer* Run(const std::string& mlir,
-                   const std::vector<PJRT_Buffer*>& inputs);
+                   const std::vector<PJRT_Buffer*>& inputs,
+                   const std::vector<int64_t>& out_dims,
+                   PJRT_Buffer_Type out_type);
 
   void Destroy(PJRT_Buffer* buffer);
 

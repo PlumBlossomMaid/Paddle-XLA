@@ -28,7 +28,7 @@ void ReluKernel(const phi::Context& dev_ctx,
   const std::string mlir = pxla::BuildRelu(ShapeOf(x), pxla::ElemName(kType));
 
   PJRT_Buffer* result =
-      pxla::PjrtRuntime::Get().Run(mlir, {DeviceOf<T>(x)});
+      pxla::PjrtRuntime::Get().Run(mlir, {DeviceOf<T>(x)}, ShapeOf(x), kType);
   AdoptOutput<T>(allocation, result, *out);
 }
 

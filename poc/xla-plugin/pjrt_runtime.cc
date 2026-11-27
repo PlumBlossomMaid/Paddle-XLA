@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "paddle/phi/core/enforce.h"
@@ -161,12 +162,14 @@ void PjrtRuntime::Download(PJRT_Buffer* src,
                            size_t bytes,
                            const std::vector<int64_t>& dims,
                            PJRT_Buffer_Type type) {
-  // TODO(layout): libtpu returns a TILED device layout for some outputs (e.g.
-  // matmul when the tile shape is not trivial) and rejects a strided
-  // host_layout, so a raw copy is only correct when the device layout matches
-  // row-major. Square/large shapes happen to match; small non-square matmuls
-  // come back transposed. Fix by setting result_layout in
-  // CompileOptionsProto (or by un-tiling here with PJRT_Buffer_GetMemoryLayout).
+  // TODO(layout): TPU returns tiled/transposed layouts for some outputs (e.g.
+  // small non-square matmuls) and libtpu refuses a strided host_layout, so this
+  // raw copy is only correct when the device layout is row-major. Setting
+  // result_layout in CompileOptionsProto was tried and is ignored, and
+  // re-ordering by PJRT_Buffer_GetMemoryLayout's minor_to_major produced
+  // out-of-range reads, so the reported tile metadata is not directly usable.
+  // Next step: dump raw bytes for a known matrix and derive the mapping
+  // empirically, or force a row-major output via an HLO transpose.
   (void)dims;
   (void)type;
   PJRT_Buffer_ToHostBuffer_Args args{};
@@ -185,7 +188,9 @@ void PjrtRuntime::Download(PJRT_Buffer* src,
 }
 
 PJRT_Buffer* PjrtRuntime::Run(const std::string& mlir,
-                              const std::vector<PJRT_Buffer*>& inputs) {
+                              const std::vector<PJRT_Buffer*>& inputs,
+                              const std::vector<int64_t>& out_dims,
+                              PJRT_Buffer_Type out_type) {
   PJRT_LoadedExecutable* executable = nullptr;
   {
     std::lock_guard<std::mutex> lock(mutex_);

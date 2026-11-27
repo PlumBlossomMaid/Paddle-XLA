@@ -202,7 +202,8 @@ C_Status MemCpyD2D(const C_Device device,
         const std::string mlir = pxla::BuildBinary("add", dims, elem);
         PJRT_Buffer* result = runtime.Run(
             mlir, {pxla::ToDevice(const_cast<void*>(src), dims, type),
-                   runtime.ZeroBuffer(dims, type)});
+                   runtime.ZeroBuffer(dims, type)},
+            dims, type);
         pxla::SetDevice(dst, result, dims, type);
         return;
       }

@@ -74,7 +74,7 @@ void MemcpyKernel(const phi::Context& dev_ctx,
   const std::string mlir =
       pxla::BuildBinary("add", dims, pxla::ElemName(kType));
   PJRT_Buffer* result = runtime.Run(
-      mlir, {DeviceOf<T>(x), runtime.ZeroBuffer(dims, kType)});
+      mlir, {DeviceOf<T>(x), runtime.ZeroBuffer(dims, kType)}, dims, kType);
   AdoptOutput<T>(allocation, result, *out);
 }
 

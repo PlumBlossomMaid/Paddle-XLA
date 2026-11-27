@@ -38,8 +38,8 @@ void AddKernel(const phi::Context& dev_ctx,
       (x_dims == out_dims && y_dims == out_dims)
           ? pxla::BuildBinary("add", out_dims, elem)
           : pxla::BuildBroadcastBinary("add", out_dims, x_dims, y_dims, elem);
-  PJRT_Buffer* result =
-      pxla::PjrtRuntime::Get().Run(mlir, {DeviceOf<T>(x), DeviceOf<T>(y)});
+  PJRT_Buffer* result = pxla::PjrtRuntime::Get().Run(
+      mlir, {DeviceOf<T>(x), DeviceOf<T>(y)}, out_dims, kType);
   AdoptOutput<T>(allocation, result, *out);
 }
 

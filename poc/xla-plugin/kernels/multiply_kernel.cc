@@ -40,8 +40,8 @@ void MultiplyKernel(const phi::Context& dev_ctx,
           : pxla::BuildBroadcastBinary("multiply", out_dims, x_dims, y_dims,
                                        elem);
 
-  PJRT_Buffer* result =
-      pxla::PjrtRuntime::Get().Run(mlir, {DeviceOf<T>(x), DeviceOf<T>(y)});
+  PJRT_Buffer* result = pxla::PjrtRuntime::Get().Run(
+      mlir, {DeviceOf<T>(x), DeviceOf<T>(y)}, out_dims, kType);
   AdoptOutput<T>(allocation, result, *out);
 }
 

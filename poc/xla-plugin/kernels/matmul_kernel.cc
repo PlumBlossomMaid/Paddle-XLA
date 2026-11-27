@@ -49,8 +49,8 @@ void MatmulKernel(const phi::Context& dev_ctx,
       pxla::BuildMatmul2D(m, k, n, transpose_x, transpose_y,
                           pxla::ElemName(kType), precision);
 
-  PJRT_Buffer* result =
-      pxla::PjrtRuntime::Get().Run(mlir, {DeviceOf<T>(x), DeviceOf<T>(y)});
+  PJRT_Buffer* result = pxla::PjrtRuntime::Get().Run(
+      mlir, {DeviceOf<T>(x), DeviceOf<T>(y)}, {m, n}, kType);
   AdoptOutput<T>(allocation, result, *out);
 }
 

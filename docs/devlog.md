@@ -257,3 +257,25 @@ d2h/h2d 配对（记住最后一次下载的源指针 + 暂存指针，命中时
 
 当前代码保留原样下载并在 `pjrt_runtime.cc` 留了 TODO；`tests/test_ops.py` 仍全绿，
 MLP 验收脚本暂时不提交，等布局修好后再加回来。
+
+#### 布局问题：已尝试的方案（都未成功，别再重复）
+
+1. **`CompileOptionsProto.executable_build_options.result_layout`**：手写 protobuf
+   （`ShapeProto{element_type=2, dimensions=3, layout=4{minor_to_major}}`）编译通过，
+   但把 `minor_to_major` 在 `[1,0]` 与 `[0,1]` 之间切换，输出完全一致 → libtpu 忽略该字段。
+2. **`host_layout` 带 strides**：libtpu 直接报
+   `does not support host_layout with strides for platform tpu`。
+3. **按 `PJRT_Buffer_GetMemoryLayout` 重排**：返回 `type=Tiled`、`minor_to_major=[0,1]`、
+   `tile_dims=[4,128]`（对 `[8,4]` 而言 tile 比 shape 还大）。按 m2m 纯置换、以及
+   按 tile 网格 + 元素内置换两种实现都读出 `1e34`/NaN 级的越界数据，说明这份 tile 元数据
+   不能直接当作物理布局描述使用。
+
+下一步建议（按可行性排序）：
+
+- 在 HLO 末尾显式 `stablehlo.transpose` 到目标顺序，让编译器把结果布局钉死在该顺序；
+  需要先确认 XLA 是否会被后续 pass 再改；
+- 用已知矩阵 dump raw bytes（`PXLA_DUMP_LAYOUT` 已能打 layout），按值反推真实映射，
+  再实现反平铺（对照 `tile_dims` 校准）；
+- 或暂时只在 D2H 时对 2-D 结果做一次转置（治标，且对方形/大尺寸会误伤）。
+
+当前代码是 raw copy + TODO；`tests/test_ops.py` 全绿，MLP 仍不能跑。
