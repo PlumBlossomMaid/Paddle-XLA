@@ -13,7 +13,7 @@ PADDLE_LIBS_DIR=${PADDLE_LIBS_DIR:-$PADDLE_ROOT/libs}
 LIBTPU_DIR=${LIBTPU_DIR:-$(python3 -c 'import os, libtpu; print(os.path.dirname(libtpu.__file__))')}
 
 g++ -std=c++17 -O2 -shared -fPIC \
-  -I"$PADDLE_INC" -I"$HERE" -I"$HERE/../pjrt-native" -I"$HERE/third_party" \
+  -I"$PADDLE_INC" -I"$HERE" -I"$HERE/../pjrt-native" -I"$HERE/compat" \
   "$HERE/pjrt_runtime.cc" \
   "$HERE/precision.cc" \
   "$HERE/device_buffer.cc" \
