@@ -301,3 +301,27 @@ Paddle 的 `Place` 是硬件位置语义，`tpu:0` 在日志、报错、kernel �
 兼容做法：`paddle_xla.set_device("xla")` 映射到 `tpu`，迁过来的用户不用改习惯。
 如果将来真的用一个插件驱动多种 PJRT 设备，再考虑改成 `xla` + `PJRT_DEVICE`，那时属于破坏性变更，
 需要提前规划。
+
+### 关于 GPU / CPU 后端（XLA 不止 TPU）
+
+XLA/PJRT 确实不止 TPU：TPU、CPU、GPU（CUDA/ROCm）、AWS Neuron 等都有 PJRT 插件。
+torch_xla 的 README 明确列的是 TPU（主目标）和 CPU 插件；GPU 走 PJRT CUDA，属于生态里另一套
+插件，不是它主推的路径。
+
+但这个环境里能用的只有 `libtpu.so`：`find` 没有 `libpjrt_cpu.so` / `libpjrt_cuda.so`，
+jaxlib 的 XLA 是编进 `_jax.so` 的，不导出 `GetPjrtApi()`。所以"顺手做 CPU/GPU"并不顺手——
+粘合层是现成的，缺的是每个后端的插件库（要自己构建 OpenXLA，小时级 + 对应工具链）。
+
+为此把粘合层和后端解耦了：`pjrt_runtime.cc` 改为 `dlopen(GetPjrtApi())`，默认路径在编译期
+写入（指向 libtpu），运行时可用 `PXLA_PJRT_LIB=/path/to/libpjrt_xxx.so` 覆盖。这样换后端不用重编译，
+但还需要处理该后端的布局差异（我们踩的 tiled layout 问题在 GPU 上同样存在）和设备命名。
+
+产品判断：**不建议现在做 GPU/CPU**。
+
+- Paddle 自己的 GPU（cuDNN/cuBLAS）和 CPU（oneDNN/MKL）后端已经很成熟；XLA-on-GPU 的优势主要在
+  fusion 和图级优化，常规 conv/gemm 打不过 cuDNN/cuBLAS，用户第一印象会是"比原生的慢"。
+- TPU 才是 Paddle 的空白地带，价值唯一。
+- 命名和范围是耦合的：只做 TPU → `tpu` 合适；如果真做一个插件驱动多种 PJRT 设备，`xla` +
+  `PJRT_DEVICE` 才是 torch_xla 那套模型，那时应该整体改名，属于需要提前规划的破坏性变更。
+
+当前优先级不变：先修布局（阻塞所有模型验收），再做 Custom Engine。

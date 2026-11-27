@@ -18,13 +18,39 @@
 
 #include <cstdio>
 #include <cstring>
+#include <dlfcn.h>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 #include "paddle/phi/core/enforce.h"
 
-extern "C" const PJRT_Api* GetPjrtApi();
+namespace {
+
+// Loads any PJRT plugin exposing GetPjrtApi(), so the glue is not tied to
+// libtpu at link time. PXLA_PJRT_LIB overrides the build-time default.
+#ifndef PXLA_DEFAULT_PJRT_LIB
+#define PXLA_DEFAULT_PJRT_LIB "libtpu.so"
+#endif
+
+const PJRT_Api* LoadPjrtApi() {
+  const char* from_env = std::getenv("PXLA_PJRT_LIB");
+  const char* path =
+      (from_env != nullptr && from_env[0] != '\0') ? from_env : PXLA_DEFAULT_PJRT_LIB;
+  void* handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+  if (handle == nullptr) {
+    fprintf(stderr, "[tpu] dlopen(%s) failed: %s\n", path, dlerror());
+    return nullptr;
+  }
+  auto entry = reinterpret_cast<const PJRT_Api* (*)()>(dlsym(handle, "GetPjrtApi"));
+  if (entry == nullptr) {
+    fprintf(stderr, "[tpu] %s does not export GetPjrtApi\n", path);
+    return nullptr;
+  }
+  return entry();
+}
+
+}  // namespace
 
 namespace pxla {
 namespace {
@@ -47,7 +73,7 @@ PjrtRuntime::PjrtRuntime() { Init(); }
 
 void PjrtRuntime::Init() {
   try {
-    api_ = GetPjrtApi();
+    api_ = LoadPjrtApi();
     if (api_ == nullptr) {
       status_ = "GetPjrtApi() returned null (libtpu not linked?)";
       return;

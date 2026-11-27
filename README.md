@@ -51,6 +51,7 @@ PaddleCustomDevice 插件  (device_type = "tpu")
 
 设备名是 `tpu`，与 Paddle 其他加速卡后端（`sdaa` / `npu` / `mlu` / `musa` / `intel_gpu`）的命名方式一致。
 从 torch-xla 过来的话，`paddle_xla.set_device("xla")` 是 `tpu` 的别名。
+后端库默认是 `libtpu.so`，运行时可设 `PXLA_PJRT_LIB=/path/to/libpjrt_xxx.so` 指向其他 PJRT 插件。
 
 ~~~python
 import paddle

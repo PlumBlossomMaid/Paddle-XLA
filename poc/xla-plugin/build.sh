@@ -24,10 +24,10 @@ g++ -std=c++17 -O2 -shared -fPIC \
   "$HERE/kernels/relu_kernel.cc" \
   "$HERE/kernels/memcpy_kernel.cc" \
   -o "$HERE/libpaddle-custom-tpu.so" \
+  -DPXLA_DEFAULT_PJRT_LIB="\"$LIBTPU_DIR/libtpu.so\"" \
   -L"$PADDLE_LIB_DIR" -l:libpaddle.so \
   -Wl,-rpath,"$PADDLE_LIB_DIR" -Wl,-rpath,"$PADDLE_LIBS_DIR" \
-  -L"$LIBTPU_DIR" -l:libtpu.so \
-  -Wl,-rpath,"$LIBTPU_DIR"
+  -ldl
 
 echo "built: $HERE/libpaddle-custom-tpu.so"
 echo "next:  CUSTOM_DEVICE_ROOT=$HERE python3 $HERE/tests/test_ops.py"
