@@ -39,6 +39,7 @@ if [ -n "$PADDLE_INC" ]; then
   echo "== build + test custom_tpu plugin (expects RESULT: PASS)"
   bash "$ROOT/poc/xla-plugin/build.sh"
   (cd "$ROOT/poc/xla-plugin" && CUSTOM_DEVICE_ROOT="$PWD" python3 tests/test_ops.py)
+  (cd "$ROOT/poc/xla-plugin" && CUSTOM_DEVICE_ROOT="$PWD" python3 tests/test_mlp.py)
 fi
 
 echo "== environment ready"

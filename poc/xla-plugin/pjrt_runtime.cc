@@ -188,21 +188,17 @@ void PjrtRuntime::Download(PJRT_Buffer* src,
                            size_t bytes,
                            const std::vector<int64_t>& dims,
                            PJRT_Buffer_Type type) {
-  // TODO(layout): TPU returns tiled/transposed layouts for some outputs (e.g.
-  // small non-square matmuls) and libtpu refuses a strided host_layout, so this
-  // raw copy is only correct when the device layout is row-major. Setting
-  // result_layout in CompileOptionsProto was tried and is ignored, and
-  // re-ordering by PJRT_Buffer_GetMemoryLayout's minor_to_major produced
-  // out-of-range reads, so the reported tile metadata is not directly usable.
-  // Next step: dump raw bytes for a known matrix and derive the mapping
-  // empirically, or force a row-major output via an HLO transpose.
-  (void)dims;
-  (void)type;
+  // libtpu rejects a strided host_layout and ignores result_layout, so fetch
+  // the raw device bytes and permute here when the device layout is not
+  // row-major. Ground truth (poc/pjrt-native/layout_probe): a [8,32]x[32,4]
+  // matmul comes back column-major with minor_to_major=[0,1].
+  std::vector<uint8_t> raw(bytes);
+
   PJRT_Buffer_ToHostBuffer_Args args{};
   args.struct_size = PJRT_Buffer_ToHostBuffer_Args_STRUCT_SIZE;
   args.src = src;
   args.host_layout = nullptr;
-  args.dst = dst;
+  args.dst = raw.data();
   args.dst_size = bytes;
   Check(api_->PJRT_Buffer_ToHostBuffer(&args), "PJRT_Buffer_ToHostBuffer");
   if (args.event != nullptr) {
@@ -210,6 +206,69 @@ void PjrtRuntime::Download(PJRT_Buffer* src,
     await.struct_size = PJRT_Event_Await_Args_STRUCT_SIZE;
     await.event = args.event;
     Check(api_->PJRT_Event_Await(&await), "PJRT_Event_Await(download)");
+  }
+
+  const size_t rank = dims.size();
+  PJRT_Buffer_GetMemoryLayout_Args la{};
+  la.struct_size = PJRT_Buffer_GetMemoryLayout_Args_STRUCT_SIZE;
+  la.buffer = src;
+  const bool have_layout =
+      api_->PJRT_Buffer_GetMemoryLayout != nullptr &&
+      api_->PJRT_Buffer_GetMemoryLayout(&la) == nullptr &&
+      la.layout.type == PJRT_Buffer_MemoryLayout_Type_Tiled &&
+      la.layout.tiled.minor_to_major_size == rank;
+  if (!have_layout || rank == 0) {
+    memcpy(dst, raw.data(), bytes);
+    return;
+  }
+
+  // Byte strides implied by the device's minor-to-major order.
+  std::vector<int64_t> strides(rank, 0);
+  int64_t accumulated = PjrtTypeSize(type);
+  bool row_major = true;
+  for (size_t i = 0; i < rank; ++i) {
+    const int64_t dim = la.layout.tiled.minor_to_major[i];
+    if (dim < 0 || static_cast<size_t>(dim) >= rank) {
+      memcpy(dst, raw.data(), bytes);
+      return;
+    }
+    strides[dim] = accumulated;
+    accumulated *= dims[dim];
+  }
+  for (size_t d = 0; d < rank; ++d) {
+    int64_t expected = 1;
+    for (size_t e = d + 1; e < rank; ++e) {
+      expected *= dims[e];
+    }
+    expected *= static_cast<int64_t>(PjrtTypeSize(type));
+    if (strides[d] != expected) {
+      row_major = false;
+    }
+  }
+  if (row_major) {
+    memcpy(dst, raw.data(), bytes);
+    return;
+  }
+
+  const size_t elem = PjrtTypeSize(type);
+  size_t total = 1;
+  for (int64_t dim : dims) {
+    total *= static_cast<size_t>(dim);
+  }
+  std::vector<int64_t> index(rank, 0);
+  for (size_t linear = 0; linear < total; ++linear) {
+    int64_t offset = 0;
+    for (size_t d = 0; d < rank; ++d) {
+      offset += index[d] * strides[d];
+    }
+    memcpy(static_cast<uint8_t*>(dst) + linear * elem, raw.data() + offset,
+           elem);
+    for (int d = static_cast<int>(rank) - 1; d >= 0; --d) {
+      if (++index[d] < dims[d]) {
+        break;
+      }
+      index[d] = 0;
+    }
   }
 }
 

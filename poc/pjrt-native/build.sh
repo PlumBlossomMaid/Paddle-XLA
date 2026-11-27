@@ -12,6 +12,10 @@ g++ -std=c++17 -O2 "$HERE/meminfo.cc" -I"$HERE" \
   -L"$LIBTPU_DIR" -l:libtpu.so -Wl,-rpath,"$LIBTPU_DIR" \
   -o "$HERE/meminfo"
 
-echo "built: $HERE/probe  $HERE/meminfo"
+g++ -std=c++17 -O2 "$HERE/layout_probe.cc" -I"$HERE" \
+  -L"$LIBTPU_DIR" -l:libtpu.so -Wl,-rpath,"$LIBTPU_DIR" \
+  -o "$HERE/layout_probe"
+
+echo "built: $HERE/probe  $HERE/meminfo  $HERE/layout_probe"
 echo "run:   $HERE/probe    # PJRT -> TPU add"
 echo "       $HERE/meminfo  # device memory limits (HBM)"

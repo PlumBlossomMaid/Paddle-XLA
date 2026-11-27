@@ -333,3 +333,30 @@ jaxlib 的 XLA 是编进 `_jax.so` 的，不导出 `GetPjrtApi()`。所以"顺�
   `PJRT_DEVICE` 才是 torch_xla 那套模型，那时应该整体改名，属于需要提前规划的破坏性变更。
 
 当前优先级不变：先修布局（阻塞所有模型验收），再做 Custom Engine。
+
+#### 布局问题：已解决（同日）
+
+**方法**：不再猜，做地面真值。`poc/pjrt-native/layout_probe` 跑一个 `out[i][j] = i*1000 + j`
+的 matmul，把 raw bytes 全部打出来反解物理位置。结果很干净：
+
+```
+raw[i + j*8] = M[i][j]        # 即列主序
+GetMemoryLayout: type=Tiled, minor_to_major=[0,1], tile=[4,128]
+```
+
+也就是说 `minor_to_major` 本身是对的（`[0,1]` → `strides[0]=1, strides[1]=8`），之前失败是
+实现 bug：把 `tile_dims` 也卷进了换算，而它在这台机器上并不是可直接使用的物理描述（tile 比 shape 还大）。
+
+**实现**：`Download` 里按 `minor_to_major` 算 strides，先判断是否已是行主序（是则直接 memcpy），
+否则用 odometer 逐元素 gather。布局缺失或 rank=0 时退回原样拷贝。
+
+**验证**：
+
+- `8x4`、`4x5`、`16x256` 三种非方形 matmul 误差均为 0；
+- MLP（8×16→32→4）max abs err **2.75e-06**，5 个算子 1.29 ms/iter；
+- `tests/test_ops.py`、`tests/test_mlp.py` 全绿。
+
+**代价**：重排是 host 上的逐元素 gather，4096² 的 `.numpy()` 约 69 ms（其中纯下载 ~20 ms）。
+后续可做分块转置（blocked transpose）优化；它只影响下载，不影响设备内计算。
+
+顺带清理：`result_layout` 那套手写 protobuf 已撤掉（libtpu 忽略的字段不值得留着占空间）。

@@ -115,7 +115,7 @@ Paddle-XLA/
 │       ├── precision.*         # matmul 精度档位
 │       ├── kernels/            # add / matmul / memcpy
 │       ├── python/paddle_xla.py# 精度的 Python 接口（ctypes）
-│       └── tests/              # 端到端测试
+│       └── tests/              # test_ops.py / test_mlp.py
 ├── benchmarks/                 # 算力/带宽/编译开销基准与结果
 ├── references/
 │   ├── upstream.md             # 参考仓库 + 固定 commit
