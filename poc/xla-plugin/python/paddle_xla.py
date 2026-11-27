@@ -18,6 +18,10 @@ Precision tiers (see docs/devlog.md for measured numbers on TPU v5e-1):
 
 The default is "highest" so results match Paddle's CPU/GPU f32 semantics. Set
 PXLA_MATMUL_PRECISION in the environment to change the startup value.
+
+Device naming: the plugin registers as "tpu", matching how every Paddle
+accelerator backend names itself (sdaa / npu / mlu / musa / intel_gpu ...).
+`set_device()` also accepts "xla" for people coming from torch-xla.
 """
 
 import ctypes
@@ -58,6 +62,17 @@ def _library():
         ]
         _lib.pxla_device_memory_stats.restype = ctypes.c_int
     return _lib
+
+
+def set_device(device="xla"):
+    """Selects the TPU device; accepts "tpu", "tpu:0" and the alias "xla"."""
+    import paddle
+
+    name = str(device)
+    if name.split(":", 1)[0] == "xla":
+        name = "tpu" + name[3:]
+    paddle.set_device(name)
+    return paddle.get_device()
 
 
 def memory_stats():

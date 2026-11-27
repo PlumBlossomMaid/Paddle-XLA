@@ -279,3 +279,25 @@ MLP 验收脚本暂时不提交，等布局修好后再加回来。
 - 或暂时只在 D2H 时对 2-D 结果做一次转置（治标，且对方形/大尺寸会误伤）。
 
 当前代码是 raw copy + TODO；`tests/test_ops.py` 全绿，MLP 仍不能跑。
+
+### 设备命名：为什么是 tpu 而不是 xla
+
+查了 Paddle 生态里各家的 `device_type`（PaddleCustomDevice/backends）：
+
+| 后端 | device_type |
+| --- | --- |
+| sdaa（本项目参考） | `sdaa` |
+| 华为昇腾 | `npu` |
+| 寒武纪 | `mlu` |
+| MooreThreads | `musa` |
+| Intel GPU / HPU | `intel_gpu` / `intel_hpu` |
+| 官方示例 | `custom_cpu` |
+
+全部是**硬件/加速卡名**，且不带前缀。torch-xla 用 `xla` 是因为它一个 PrivateUse1 后端要同时覆盖
+TPU/GPU/CPU（靠 `PJRT_DEVICE` 选底层），而 PyTorch 自己的设备名仍然是 `cuda` / `mps` / `xpu` / `hpu`。
+Paddle 的 `Place` 是硬件位置语义，`tpu:0` 在日志、报错、kernel 派发里更自解释；"XLA" 这层信息
+已经在项目名（Paddle-XLA）和插件二进制里了。
+
+兼容做法：`paddle_xla.set_device("xla")` 映射到 `tpu`，迁过来的用户不用改习惯。
+如果将来真的用一个插件驱动多种 PJRT 设备，再考虑改成 `xla` + `PJRT_DEVICE`，那时属于破坏性变更，
+需要提前规划。
