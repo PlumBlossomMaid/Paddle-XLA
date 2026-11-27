@@ -100,3 +100,39 @@ CUSTOM_DEVICE_ROOT=$PWD/poc/xla-plugin python3 benchmarks/paddle_e2e.py
 编译选项 `kCompileOptions` 是手写的 `CompileOptionsProto` 字节
 （`num_replicas=1, num_partitions=1`），换设备后如报错，用
 `protoc --encode` 重新生成更稳妥。
+
+## 验收标准（跨框架）
+
+`cross_framework.py` 用同一份 MNIST 数据、同一组权重（torch CPU 训练）、同一循环结构，
+分别在 torch-cpu、torch-tpu（PyTorch 原生 TPU 后端）、paddle-tpu（本插件）上跑，
+输出精度与 warm 延迟。每个后端各起一个进程（两个 PJRT 客户端不能共存）。
+
+~~~bash
+python3 benchmarks/cross_framework.py --gate --json benchmarks/results/cross_framework.json
+~~~
+
+**精度门（硬性）**：
+
+- `|acc - acc_torch_cpu| < 1e-3`
+- 预测一致率 `> 99.9%`
+- `max |logit - logit_torch_cpu| < 1e-2`
+
+**性能门（分阶段）**：
+
+- Phase 1（逐算子后端）：warm 不慢于 torch-tpu，且相对上次基线不回退；
+- Phase 3（Custom Engine 之后）：warm ≤ torch-tpu 的 1.1 倍，作为硬门槛。
+
+**必须注明精度档位**：本插件默认 `HIGHEST`（f32 等价）；torch-tpu 的 f32 matmul 默认是
+bf16（实测与 CPU 最大差 2.7e-02）。不对齐档位谈性能没有意义——bf16 和 bf16x3 的成本差 4.8 倍。
+
+2026-11-27 实测（10000 张测试图）：
+
+| backend | acc | max\|Δlogit\| vs cpu | 预测一致 | cold ms | warm ms |
+| --- | --- | --- | --- | --- | --- |
+| torch-cpu | 0.9305 | 0 | 1.0000 | 8.1 | 8.1 |
+| torch-tpu | 0.9303 | 2.7e-02 | 0.9997 | 750.8 | 129.5 |
+| paddle-tpu | 0.9305 | 3.8e-06 | 1.0000 | 869.1 | 28.9 |
+
+注意：单算子微基准里我们比 torch-tpu 慢（0.29 ms vs 0.12 ms，`matmul 1000x784x128`），
+但在带 H2D/D2H 的真实循环里反而快 4.5 倍——torch-tpu 的 lazy 图在每批 `to(device)`/`cpu()`
+时开销更大。**结论要基于完整循环，而不是单算子。**

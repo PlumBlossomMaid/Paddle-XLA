@@ -393,3 +393,31 @@ MXU 吃不满；而 add/relu 基本就是 171 µs 的调度地板。这两点再
 **小算子的端到端瓶颈是 dispatch，不是算力**，Custom Engine 仍是下一个杠杆。
 
 新增 `tests/test_mnist.py`（已在 `setup_colab.sh` 里串上）。
+
+### 跨框架验收（新增 benchmarks/cross_framework.py）
+
+用户要求"每个环节用同等的 torch 代码对比精度，性能接近持平才算可提交"。落地成一个脚本：
+同一份 MNIST、同一组权重（torch-cpu 训练）、同一循环，跑 torch-cpu / torch-tpu / paddle-tpu，
+每个后端独立进程（两个 PJRT 客户端不能共存，父进程只做 npz 比对）。
+
+实测（10000 张）：
+
+| backend | acc | max|Δlogit| vs cpu | 预测一致 | cold | warm |
+| --- | --- | --- | --- | --- | --- | --- |
+| torch-cpu | 0.9305 | 0 | 1.0000 | 8.1 ms | 8.1 ms |
+| torch-tpu | 0.9303 | 2.7e-02 | 0.9997 | 750.8 ms | 129.5 ms |
+| paddle-tpu | 0.9305 | 3.8e-06 | 1.0000 | 869.1 ms | 28.9 ms |
+
+两个反直觉的点：
+
+1. **torch-tpu 的 f32 matmul 默认是 bf16**（与 CPU 最大差 2.7e-02），我们默认 HIGHEST
+   （3.8e-06）。不对齐档位谈性能没有意义。
+2. **单算子我们慢、整循环我们快**：`matmul 1000x784x128` 单算子 0.29 ms vs torch 0.12 ms；
+   但带 H2D/D2H 的 10 批循环，我们 28.9 ms vs torch 129.5 ms。原因是 torch-tpu 的 lazy 图
+   在每批 `to(device)`/`cpu()` 处开销更大。**所以性能结论必须基于完整循环。**
+
+验收门槛（已写进 benchmarks/README）：
+
+- 精度（硬）：|Δacc| < 1e-3、预测一致 > 99.9%、max|Δlogit| < 1e-2；
+- 性能（分阶段）：Phase 1 要求 warm 不慢于 torch-tpu 且不回退；Phase 3（Custom Engine 后）
+  要求 ≤ torch-tpu 的 1.1 倍。当前 Phase 1 已满足（0.22x）。

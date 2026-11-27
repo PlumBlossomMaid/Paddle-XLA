@@ -1,0 +1,28 @@
+{
+  "accuracy": {
+    "torch-cpu": 0.9305,
+    "torch-tpu": 0.9303,
+    "paddle-tpu": 0.9305
+  },
+  "max_logit_diff_vs_cpu": {
+    "torch-cpu": 0.0,
+    "torch-tpu": 0.027387619018554688,
+    "paddle-tpu": 3.814697265625e-06
+  },
+  "prediction_agreement_vs_cpu": {
+    "torch-cpu": 1.0,
+    "torch-tpu": 0.9997,
+    "paddle-tpu": 1.0
+  },
+  "cold_ms": {
+    "torch-cpu": 8.12333099929674,
+    "torch-tpu": 750.7762440000079,
+    "paddle-tpu": 869.0767099997174
+  },
+  "warm_ms": {
+    "torch-cpu": 8.12333099929674,
+    "torch-tpu": 129.4655560004685,
+    "paddle-tpu": 28.903071000058844
+  },
+  "warm_ratio_paddle_vs_torch_tpu": 0.22324911654459084
+}
