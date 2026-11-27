@@ -6,3 +6,6 @@ build/
 __pycache__/
 *.pyc
 .DS_Store
+poc/xla-plugin/*.so
+benchmarks/build/
+benchmarks/results/*.tmp

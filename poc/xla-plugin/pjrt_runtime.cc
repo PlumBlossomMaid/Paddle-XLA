@@ -1,0 +1,243 @@
+// Copyright (c) 2026 Paddle-XLA Authors. All Rights Reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "pjrt_runtime.h"
+
+#include <cstdio>
+
+#include "paddle/phi/core/enforce.h"
+
+extern "C" const PJRT_Api* GetPjrtApi();
+
+namespace pxla {
+namespace {
+
+// CompileOptionsProto {
+//   executable_build_options(3) { num_replicas(4) = 1, num_partitions(5) = 1 }
+// }
+// libtpu rejects compilation with "Not enough cores available for device
+// assignment" unless both counts are set explicitly.
+constexpr char kCompileOptions[] = {0x1A, 0x04, 0x20, 0x01, 0x28, 0x01};
+
+}  // namespace
+
+PjrtRuntime& PjrtRuntime::Get() {
+  static PjrtRuntime runtime;
+  return runtime;
+}
+
+PjrtRuntime::PjrtRuntime() { Init(); }
+
+void PjrtRuntime::Init() {
+  try {
+    api_ = GetPjrtApi();
+    if (api_ == nullptr) {
+      status_ = "GetPjrtApi() returned null (libtpu not linked?)";
+      return;
+    }
+
+    PJRT_Plugin_Initialize_Args init{};
+    init.struct_size = PJRT_Plugin_Initialize_Args_STRUCT_SIZE;
+    Check(api_->PJRT_Plugin_Initialize(&init), "PJRT_Plugin_Initialize");
+
+    PJRT_Client_Create_Args create{};
+    create.struct_size = PJRT_Client_Create_Args_STRUCT_SIZE;
+    create.create_options = nullptr;
+    create.num_options = 0;
+    Check(api_->PJRT_Client_Create(&create), "PJRT_Client_Create");
+    client_ = create.client;
+
+    PJRT_Client_Devices_Args devices{};
+    devices.struct_size = PJRT_Client_Devices_Args_STRUCT_SIZE;
+    devices.client = client_;
+    Check(api_->PJRT_Client_Devices(&devices), "PJRT_Client_Devices");
+    for (size_t i = 0; i < devices.num_devices; ++i) {
+      devices_.push_back(const_cast<PJRT_Device*>(devices.devices[i]));
+    }
+    num_devices_ = static_cast<int>(devices_.size());
+
+    std::string platform = "unknown";
+    if (api_->PJRT_Client_PlatformName != nullptr) {
+      PJRT_Client_PlatformName_Args name{};
+      name.struct_size = PJRT_Client_PlatformName_Args_STRUCT_SIZE;
+      name.client = client_;
+      if (api_->PJRT_Client_PlatformName(&name) == nullptr) {
+        platform.assign(name.platform_name, name.platform_name_size);
+      }
+    }
+
+    char buffer[128];
+    snprintf(buffer,
+             sizeof(buffer),
+             "initialized (platform=%s, devices=%d)",
+             platform.c_str(),
+             num_devices_);
+    status_ = buffer;
+  } catch (const std::exception& e) {
+    client_ = nullptr;
+    devices_.clear();
+    num_devices_ = 0;
+    status_ = e.what();
+  }
+}
+
+void PjrtRuntime::Check(PJRT_Error* error, const char* what) const {
+  if (error == nullptr) {
+    return;
+  }
+
+  std::string message = "<no message>";
+  if (api_ != nullptr && api_->PJRT_Error_Message != nullptr) {
+    PJRT_Error_Message_Args args{};
+    args.struct_size = PJRT_Error_Message_Args_STRUCT_SIZE;
+    args.error = error;
+    api_->PJRT_Error_Message(&args);
+    if (args.message != nullptr) {
+      message.assign(args.message, args.message_size);
+    }
+  }
+  if (api_ != nullptr && api_->PJRT_Error_Destroy != nullptr) {
+    PJRT_Error_Destroy_Args destroy{};
+    destroy.struct_size = PJRT_Error_Destroy_Args_STRUCT_SIZE;
+    destroy.error = error;
+    api_->PJRT_Error_Destroy(&destroy);
+  }
+  PADDLE_THROW(phi::errors::External("custom_tpu: " + std::string(what) +
+                                     " failed: " + message));
+}
+
+PJRT_Buffer* PjrtRuntime::Upload(const void* data,
+                                 const std::vector<int64_t>& dims,
+                                 PJRT_Buffer_Type type) {
+  if (!ok()) {
+    PADDLE_THROW(phi::errors::External("custom_tpu: PJRT runtime unavailable: " +
+                                       status_));
+  }
+
+  PJRT_Client_BufferFromHostBuffer_Args args{};
+  args.struct_size = PJRT_Client_BufferFromHostBuffer_Args_STRUCT_SIZE;
+  args.client = client_;
+  args.data = data;
+  args.type = type;
+  args.dims = dims.data();
+  args.num_dims = dims.size();
+  args.byte_strides = nullptr;
+  args.num_byte_strides = 0;
+  args.host_buffer_semantics =
+      PJRT_HostBufferSemantics_kImmutableUntilTransferCompletes;
+  args.device = device();
+  args.memory = nullptr;
+  args.device_layout = nullptr;
+  Check(api_->PJRT_Client_BufferFromHostBuffer(&args),
+        "PJRT_Client_BufferFromHostBuffer");
+
+  if (args.done_with_host_buffer != nullptr) {
+    PJRT_Event_Await_Args await{};
+    await.struct_size = PJRT_Event_Await_Args_STRUCT_SIZE;
+    await.event = args.done_with_host_buffer;
+    Check(api_->PJRT_Event_Await(&await), "PJRT_Event_Await(upload)");
+  }
+  return args.buffer;
+}
+
+void PjrtRuntime::Download(PJRT_Buffer* src, void* dst, size_t bytes) {
+  PJRT_Buffer_ToHostBuffer_Args args{};
+  args.struct_size = PJRT_Buffer_ToHostBuffer_Args_STRUCT_SIZE;
+  args.src = src;
+  args.host_layout = nullptr;
+  args.dst = dst;
+  args.dst_size = bytes;
+  Check(api_->PJRT_Buffer_ToHostBuffer(&args), "PJRT_Buffer_ToHostBuffer");
+
+  if (args.event != nullptr) {
+    PJRT_Event_Await_Args await{};
+    await.struct_size = PJRT_Event_Await_Args_STRUCT_SIZE;
+    await.event = args.event;
+    Check(api_->PJRT_Event_Await(&await), "PJRT_Event_Await(download)");
+  }
+}
+
+PJRT_Buffer* PjrtRuntime::Run(const std::string& mlir,
+                              const std::vector<PJRT_Buffer*>& inputs) {
+  PJRT_LoadedExecutable* executable = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    executable = CompileLocked(mlir);
+  }
+
+  std::vector<PJRT_Buffer*> outputs(1, nullptr);
+  PJRT_Buffer* const* argument_lists[1] = {inputs.data()};
+  PJRT_Buffer** output_lists[1] = {outputs.data()};
+  PJRT_Event* complete_events[1] = {nullptr};
+
+  PJRT_LoadedExecutable_Execute_Args args{};
+  args.struct_size = PJRT_LoadedExecutable_Execute_Args_STRUCT_SIZE;
+  args.executable = executable;
+  // libtpu segfaults on a null options pointer even though the fields are
+  // unused; always pass a zero-initialized struct.
+  PJRT_ExecuteOptions options{};
+  options.struct_size = PJRT_ExecuteOptions_STRUCT_SIZE;
+  args.options = &options;
+  args.argument_lists = argument_lists;
+  args.num_devices = 1;
+  args.num_args = inputs.size();
+  args.output_lists = output_lists;
+  args.device_complete_events = complete_events;
+  args.execute_device = device();
+  Check(api_->PJRT_LoadedExecutable_Execute(&args),
+        "PJRT_LoadedExecutable_Execute");
+  return outputs[0];
+}
+
+PJRT_LoadedExecutable* PjrtRuntime::CompileLocked(const std::string& mlir) {
+  auto it = cache_.find(mlir);
+  if (it != cache_.end()) {
+    return it->second;
+  }
+
+  if (getenv("PXLA_DUMP_HLO") != nullptr) {
+    fprintf(stderr, "=== custom_tpu HLO ===\n%s=== end ===\n", mlir.c_str());
+  }
+
+  PJRT_Program program{};
+  program.struct_size = PJRT_Program_STRUCT_SIZE;
+  program.code = const_cast<char*>(mlir.data());
+  program.code_size = mlir.size();
+  program.format = const_cast<char*>("mlir");
+  program.format_size = 4;
+
+  PJRT_Client_Compile_Args args{};
+  args.struct_size = PJRT_Client_Compile_Args_STRUCT_SIZE;
+  args.client = client_;
+  args.program = &program;
+  args.compile_options = kCompileOptions;
+  args.compile_options_size = sizeof(kCompileOptions);
+  Check(api_->PJRT_Client_Compile(&args), "PJRT_Client_Compile");
+
+  cache_[mlir] = args.executable;
+  return args.executable;
+}
+
+void PjrtRuntime::Destroy(PJRT_Buffer* buffer) {
+  if (buffer == nullptr || api_ == nullptr ||
+      api_->PJRT_Buffer_Destroy == nullptr) {
+    return;
+  }
+  PJRT_Buffer_Destroy_Args args{};
+  args.struct_size = PJRT_Buffer_Destroy_Args_STRUCT_SIZE;
+  args.buffer = buffer;
+  api_->PJRT_Buffer_Destroy(&args);
+}
+
+}  // namespace pxla

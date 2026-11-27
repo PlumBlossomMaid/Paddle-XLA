@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Builds the custom_tpu plugin (runtime + PJRT glue + kernels).
+#
+# Usage: bash build.sh
+# Env:   PADDLE_INC / PADDLE_LIB_DIR / LIBTPU_DIR override auto-detection.
+set -eo pipefail
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+PADDLE_ROOT=$(python3 -c 'import os, paddle; print(os.path.dirname(paddle.__file__))')
+PADDLE_INC=${PADDLE_INC:-$PADDLE_ROOT/include}
+PADDLE_LIB_DIR=${PADDLE_LIB_DIR:-$PADDLE_ROOT/base}
+PADDLE_LIBS_DIR=${PADDLE_LIBS_DIR:-$PADDLE_ROOT/libs}
+LIBTPU_DIR=${LIBTPU_DIR:-$(python3 -c 'import os, libtpu; print(os.path.dirname(libtpu.__file__))')}
+
+g++ -std=c++17 -O2 -shared -fPIC \
+  -I"$PADDLE_INC" -I"$HERE" -I"$HERE/../pjrt-native" \
+  "$HERE/pjrt_runtime.cc" \
+  "$HERE/runtime_tpu.cc" \
+  "$HERE/kernels/add_kernel.cc" \
+  "$HERE/kernels/matmul_kernel.cc" \
+  "$HERE/kernels/memcpy_kernel.cc" \
+  -o "$HERE/libpaddle-custom-tpu.so" \
+  -L"$PADDLE_LIB_DIR" -l:libpaddle.so \
+  -Wl,-rpath,"$PADDLE_LIB_DIR" -Wl,-rpath,"$PADDLE_LIBS_DIR" \
+  -L"$LIBTPU_DIR" -l:libtpu.so \
+  -Wl,-rpath,"$LIBTPU_DIR"
+
+echo "built: $HERE/libpaddle-custom-tpu.so"
+echo "next:  CUSTOM_DEVICE_ROOT=$HERE python3 $HERE/tests/test_ops.py"
