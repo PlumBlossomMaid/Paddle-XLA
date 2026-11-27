@@ -298,6 +298,14 @@ TPU/GPU/CPU（靠 `PJRT_DEVICE` 选底层），而 PyTorch 自己的设备名仍
 Paddle 的 `Place` 是硬件位置语义，`tpu:0` 在日志、报错、kernel 派发里更自解释；"XLA" 这层信息
 已经在项目名（Paddle-XLA）和插件二进制里了。
 
+类比：`set_device("gpu")` 背后是 CUDA，但 Paddle 从不要求用户写 `cuda`；同理我们背后是 XLA，
+用户只写 `tpu`。Paddle 有两条接入路径——内置/fork（CUDA、MUSA、iluvatar、Metax 都表现为 `gpu`）
+和 custom device 插件（`sdaa` / `npu` / `mlu` / `musa` / `intel_gpu`，按硬件或厂商命名），
+本项目属于后者，`tpu` 与 `npu` / `mlu` 同类。
+
+边界：CUDA 是 NVIDIA 专属，XLA 不是（也能驱动 CPU/GPU），所以"XLA→TPU"只在当前范围成立；
+将来若用 XLA 驱动别的设备，设备名必须变，那时 `xla` + `PJRT_DEVICE` 才成立。
+
 兼容做法：`paddle_xla.set_device("xla")` 映射到 `tpu`，迁过来的用户不用改习惯。
 如果将来真的用一个插件驱动多种 PJRT 设备，再考虑改成 `xla` + `PJRT_DEVICE`，那时属于破坏性变更，
 需要提前规划。
