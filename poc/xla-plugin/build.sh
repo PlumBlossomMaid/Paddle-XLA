@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the custom_tpu plugin (runtime + PJRT glue + kernels).
+# Builds the TPU plugin (runtime + PJRT glue + kernels).
 #
 # Usage: bash build.sh
 # Env:   PADDLE_INC / PADDLE_LIB_DIR / LIBTPU_DIR override auto-detection.
@@ -15,6 +15,8 @@ LIBTPU_DIR=${LIBTPU_DIR:-$(python3 -c 'import os, libtpu; print(os.path.dirname(
 g++ -std=c++17 -O2 -shared -fPIC \
   -I"$PADDLE_INC" -I"$HERE" -I"$HERE/../pjrt-native" \
   "$HERE/pjrt_runtime.cc" \
+  "$HERE/precision.cc" \
+  "$HERE/device_buffer.cc" \
   "$HERE/runtime_tpu.cc" \
   "$HERE/kernels/add_kernel.cc" \
   "$HERE/kernels/matmul_kernel.cc" \

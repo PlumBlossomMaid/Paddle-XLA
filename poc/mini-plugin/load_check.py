@@ -1,4 +1,4 @@
-"""Verify that Paddle loads the minimal custom_tpu plugin.
+"""Verify that Paddle loads the minimal tpu plugin.
 
 Usage:
     PADDLE_INC=... bash build.sh
@@ -16,9 +16,9 @@ from paddle.base import core  # noqa: E402
 types = core.get_all_custom_device_type()
 print("paddle version:", paddle.__version__)
 print("custom device types:", types)
-if "custom_tpu" in types:
-    print("custom device count:", core.get_custom_device_count("custom_tpu"))
-    print("OK: custom_tpu plugin loaded")
+if "tpu" in types:
+    print("custom device count:", core.get_custom_device_count("tpu"))
+    print("OK: tpu plugin loaded")
 else:
-    print("FAIL: custom_tpu not loaded")
+    print("FAIL: tpu not loaded")
     sys.exit(1)

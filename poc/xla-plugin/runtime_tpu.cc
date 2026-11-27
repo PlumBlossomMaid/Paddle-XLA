@@ -12,45 +12,52 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <stdexcept>
 #include <iostream>
+#include <sstream>
+#include <vector>
 
+#include "device_buffer.h"
 #include "paddle/phi/backends/device_ext.h"
 #include "pjrt_runtime.h"
 
 namespace {
 
 int g_current_device = 0;
-constexpr size_t kStagingBudgetBytes = size_t(8) << 30;
-
-size_t ReadMeminfoKb(const char* key) {
-  FILE* fp = fopen("/proc/meminfo", "r");
-  if (fp == nullptr) {
-    return 0;
-  }
-  char line[256];
-  size_t value = 0;
-  const size_t key_len = strlen(key);
-  while (fgets(line, sizeof(line), fp) != nullptr) {
-    if (strncmp(line, key, key_len) == 0) {
-      sscanf(line + key_len, "%zu", &value);
-      break;
-    }
-  }
-  fclose(fp);
-  return value;
-}
+constexpr size_t kDefaultHbmBytes = size_t(16) << 30;  // TPU v5e-1 HBM
 
 int DeviceCount() {
   pxla::PjrtRuntime& runtime = pxla::PjrtRuntime::Get();
   if (!runtime.ok()) {
-    std::cerr << "[custom_tpu] PJRT unavailable: " << runtime.status()
-              << std::endl;
+    std::cerr << "[tpu] PJRT unavailable: " << runtime.status() << std::endl;
     return 0;
   }
   return runtime.num_devices();
+}
+
+// Keeps C ABI entry points from leaking C++ exceptions across the boundary.
+template <typename Fn>
+C_Status Guard(Fn&& fn) {
+  try {
+    fn();
+    return C_SUCCESS;
+  } catch (const std::exception& e) {
+    std::cerr << "[tpu] " << e.what() << std::endl;
+    return C_FAILED;
+  }
+}
+
+size_t HbmBytes() {
+  const char* raw = std::getenv("PXLA_HBM_BYTES");
+  if (raw != nullptr && raw[0] != '\0') {
+    return static_cast<size_t>(strtoull(raw, nullptr, 10));
+  }
+  return kDefaultHbmBytes;
 }
 
 }  // namespace
@@ -59,7 +66,7 @@ extern "C" {
 
 C_Status Init() {
   pxla::PjrtRuntime& runtime = pxla::PjrtRuntime::Get();
-  std::cout << "[custom_tpu] " << runtime.status() << std::endl;
+  std::cout << "[tpu] " << runtime.status() << std::endl;
   return C_SUCCESS;
 }
 
@@ -103,38 +110,75 @@ C_Status VisibleDevices(size_t* devices) {
   return C_SUCCESS;
 }
 
-// Phase 1: device memory is host staging memory. Real PJRT buffer handles come
-// with the allocator rework (Phase 1 step 2).
+// The pointer handed to Paddle is a DeviceBuffer wrapper: PJRT buffers are
+// opaque handles, and data stays on the TPU between kernels.
+bool DebugAlloc() {
+  static const bool enabled = std::getenv("PXLA_DEBUG_ALLOC") != nullptr;
+  return enabled;
+}
+
 C_Status Allocate(const C_Device device, void** ptr, size_t size) {
-  void* data = malloc(size);
-  if (data == nullptr) {
-    *ptr = nullptr;
-    return C_FAILED;
-  }
+  return Guard([&]() {
+    void* data = malloc(size == 0 ? 1 : size);
+    if (data == nullptr) {
+      throw std::bad_alloc();
+    }
+    pxla::RegisterChunk(data, size);
+    *ptr = data;
+    if (DebugAlloc()) {
+      std::cerr << "[tpu] alloc " << data << " size " << size << std::endl;
+    }
+  });
+}
+
+// Host allocations (D2H targets, HostAlloc) are real host memory.
+C_Status AllocateHost(const C_Device device, void** ptr, size_t size) {
+  void* data = malloc(size == 0 ? 1 : size);
   *ptr = data;
-  return C_SUCCESS;
+  if (DebugAlloc()) {
+    std::cerr << "[tpu] alloc_host " << data << " size " << size << std::endl;
+  }
+  return data == nullptr ? C_FAILED : C_SUCCESS;
 }
 
 C_Status Deallocate(const C_Device device, void* ptr, size_t size) {
+  if (DebugAlloc()) {
+    std::cerr << "[tpu] free " << ptr << " size " << size << std::endl;
+  }
+  return Guard([&]() {
+    pxla::UnregisterChunk(ptr, size);
+    free(ptr);
+  });
+}
+
+C_Status DeallocateHost(const C_Device device, void* ptr, size_t size) {
   free(ptr);
   return C_SUCCESS;
 }
 
-C_Status MemCpy(const C_Device device,
-                void* dst,
-                const void* src,
-                size_t size) {
-  memcpy(dst, src, size);
-  return C_SUCCESS;
+C_Status MemCpyH2D(const C_Device device,
+                   void* dst,
+                   const void* src,
+                   size_t size) {
+  return Guard([&]() { pxla::WriteHost(dst, src, size); });
 }
 
-C_Status AsyncMemCpy(const C_Device device,
-                     C_Stream stream,
-                     void* dst,
-                     const void* src,
-                     size_t size) {
-  memcpy(dst, src, size);
-  return C_SUCCESS;
+C_Status MemCpyD2H(const C_Device device,
+                   void* dst,
+                   const void* src,
+                   size_t size) {
+  return Guard([&]() { pxla::ReadHost(src, dst, size); });
+}
+
+C_Status MemCpyD2D(const C_Device device,
+                   void* dst,
+                   const void* src,
+                   size_t size) {
+  return Guard([&]() {
+    std::vector<uint8_t> staging(size);
+    pxla::ReadHost(src, staging.data(), size);
+    pxla::WriteHost(dst, staging.data(), size);
+  });
 }
 
 C_Status MemCpyP2P(const C_Device dst_device,
@@ -142,8 +186,31 @@ C_Status MemCpyP2P(const C_Device dst_device,
                    void* dst,
                    const void* src,
                    size_t size) {
-  memcpy(dst, src, size);
-  return C_SUCCESS;
+  return MemCpyD2D(dst_device, dst, src, size);
+}
+
+C_Status AsyncMemCpyH2D(const C_Device device,
+                        C_Stream stream,
+                        void* dst,
+                        const void* src,
+                        size_t size) {
+  return MemCpyH2D(device, dst, src, size);
+}
+
+C_Status AsyncMemCpyD2H(const C_Device device,
+                        C_Stream stream,
+                        void* dst,
+                        const void* src,
+                        size_t size) {
+  return MemCpyD2H(device, dst, src, size);
+}
+
+C_Status AsyncMemCpyD2D(const C_Device device,
+                        C_Stream stream,
+                        void* dst,
+                        const void* src,
+                        size_t size) {
+  return MemCpyD2D(device, dst, src, size);
 }
 
 C_Status AsyncMemCpyP2P(const C_Device dst_device,
@@ -152,8 +219,7 @@ C_Status AsyncMemCpyP2P(const C_Device dst_device,
                         void* dst,
                         const void* src,
                         size_t size) {
-  memcpy(dst, src, size);
-  return C_SUCCESS;
+  return MemCpyP2P(dst_device, src_device, dst, src, size);
 }
 
 C_Status CreateStream(const C_Device device, C_Stream* stream) {
@@ -192,18 +258,14 @@ C_Status StreamWaitEvent(const C_Device device,
   return C_SUCCESS;
 }
 
-// Reports the host staging budget rather than TPU HBM: Paddle allocates from
-// this pool with device_memory_allocate, which currently returns host memory.
+// With data resident in PJRT buffers, this is TPU HBM rather than host RAM.
 C_Status DeviceMemStats(const C_Device device,
                         size_t* total_memory,
                         size_t* free_memory) {
-  const size_t host_total = ReadMeminfoKb("MemTotal:") * 1024;
-  const size_t host_free = ReadMeminfoKb("MemAvailable:") * 1024;
-  *total_memory = kStagingBudgetBytes;
-  *free_memory = host_total == 0 ? kStagingBudgetBytes / 2
-                                 : (host_free < kStagingBudgetBytes
-                                        ? host_free
-                                        : kStagingBudgetBytes);
+  const size_t total = HbmBytes();
+  const size_t used = pxla::DeviceBytesInUse();
+  *total_memory = total;
+  *free_memory = used < total ? total - used : 0;
   (void)device;
   return C_SUCCESS;
 }
@@ -274,8 +336,8 @@ C_Status ProfilerCollectData(C_Profiler prof,
 
 void InitPlugin(CustomRuntimeParams* params) {
   PADDLE_CUSTOM_RUNTIME_CHECK_VERSION(params);
-  params->device_type = const_cast<char*>("custom_tpu");
-  params->sub_device_type = const_cast<char*>("v0.2");
+  params->device_type = const_cast<char*>("tpu");
+  params->sub_device_type = const_cast<char*>("v0.3");
 
   memset(reinterpret_cast<void*>(params->interface), 0,
          sizeof(C_DeviceInterface));
@@ -300,19 +362,19 @@ void InitPlugin(CustomRuntimeParams* params) {
   params->interface->synchronize_event = SyncEvent;
   params->interface->stream_wait_event = StreamWaitEvent;
 
-  params->interface->memory_copy_h2d = MemCpy;
-  params->interface->memory_copy_d2d = MemCpy;
-  params->interface->memory_copy_d2h = MemCpy;
+  params->interface->memory_copy_h2d = MemCpyH2D;
+  params->interface->memory_copy_d2d = MemCpyD2D;
+  params->interface->memory_copy_d2h = MemCpyD2H;
   params->interface->memory_copy_p2p = MemCpyP2P;
-  params->interface->async_memory_copy_h2d = AsyncMemCpy;
-  params->interface->async_memory_copy_d2d = AsyncMemCpy;
-  params->interface->async_memory_copy_d2h = AsyncMemCpy;
+  params->interface->async_memory_copy_h2d = AsyncMemCpyH2D;
+  params->interface->async_memory_copy_d2d = AsyncMemCpyD2D;
+  params->interface->async_memory_copy_d2h = AsyncMemCpyD2H;
   params->interface->async_memory_copy_p2p = AsyncMemCpyP2P;
   params->interface->device_memory_allocate = Allocate;
-  params->interface->host_memory_allocate = Allocate;
+  params->interface->host_memory_allocate = AllocateHost;
   params->interface->unified_memory_allocate = Allocate;
   params->interface->device_memory_deallocate = Deallocate;
-  params->interface->host_memory_deallocate = Deallocate;
+  params->interface->host_memory_deallocate = DeallocateHost;
   params->interface->unified_memory_deallocate = Deallocate;
 
   params->interface->get_device_count = GetDevicesCount;

@@ -15,10 +15,10 @@
 #pragma once
 
 #include <cstdint>
-#include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "device_buffer.h"
 #include "hlo.h"
 #include "paddle/phi/capi/all.h"
 #include "paddle/phi/core/enforce.h"
@@ -54,26 +54,30 @@ inline std::vector<int64_t> ShapeOf(const phi::DenseTensor& tensor) {
   return dims;
 }
 
+inline void* DataOf(const phi::DenseTensor& tensor) {
+  return tensor.data<uint8_t>();
+}
+
 // Throws Paddle's EnforceNotMet so the failure surfaces as a Python exception
 // instead of aborting the interpreter.
 inline void Require(bool condition, const std::string& message) {
   if (!condition) {
-    PADDLE_THROW(phi::errors::InvalidArgument("custom_tpu: " + message));
+    PADDLE_THROW(phi::errors::InvalidArgument("tpu: " + message));
   }
 }
 
-// Destroys the PJRT buffer on scope exit so that exceptions do not leak it.
-class BufferGuard {
- public:
-  explicit BufferGuard(PJRT_Buffer* buffer) : buffer_(buffer) {}
-  ~BufferGuard() { pxla::PjrtRuntime::Get().Destroy(buffer_); }
-  BufferGuard(const BufferGuard&) = delete;
-  BufferGuard& operator=(const BufferGuard&) = delete;
+// Device handle for an input tensor; uploads only if the data is host-resident.
+template <typename T>
+PJRT_Buffer* DeviceOf(const phi::DenseTensor& tensor) {
+  return pxla::ToDevice(DataOf(tensor), ShapeOf(tensor), PjrtType<T>::kType);
+}
 
-  PJRT_Buffer* get() const { return buffer_; }
-
- private:
-  PJRT_Buffer* buffer_;
-};
+// Hands a kernel result to the allocation Paddle owns: the data stays in a
+// PJRT buffer, and no download happens here.
+template <typename T>
+void AdoptOutput(void* allocation, PJRT_Buffer* result,
+                 const phi::DenseTensor& out) {
+  pxla::SetDevice(allocation, result, ShapeOf(out), PjrtType<T>::kType);
+}
 
 }  // namespace custom_kernel

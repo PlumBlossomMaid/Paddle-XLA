@@ -133,3 +133,81 @@ RESULT: PASS
 - benchmark 里 `precision=HIGH` 的编译 2.3 s、`HIGHEST` 6.1 s，说明"每形状重编译"不可接受，
   executable 缓存按 HLO 文本做 key 是必需的。
 
+
+---
+
+## 2026-11-27　Phase 1 收尾：设备名、精度档位、设备常驻（step 2 / 3）
+
+### 设备名
+
+`device_type = "tpu"`，用户写 `paddle.set_device("tpu")`。kernel 注册的 backend 名同步改为 `tpu`，
+`poc/mini-plugin`、测试与文档一并更新。日志前缀统一为 `[tpu]`。
+
+### 精度档位（可运行时切换）
+
+- 默认 `HIGHEST`（与 Paddle 的 f32 语义对齐）；
+- 环境变量 `PXLA_MATMUL_PRECISION=default|high|highest`，首次使用时读取并打印实际生效值；
+- C 符号 `pxla_set_matmul_precision(const char*)` / `pxla_get_matmul_precision()`；
+- Python 侧 `poc/xla-plugin/python/paddle_xla.py`：`set_matmul_precision` / `get_matmul_precision` /
+  `matmul_precision` 上下文管理器（ctypes 调用已加载的 .so，无需重启）；
+- HLO 的缓存 key 是文本，包含 `precision`，切换后自动命中或新建对应 executable。
+
+实测（同一进程内切换，512³，输入取自 [0,1) 均匀分布）：
+
+| 档位 | 最大绝对误差 | 4096³ 裸设备吞吐 | 1024³ 端到端吞吐 |
+| --- | --- | --- | --- |
+| highest | 3.0e-5 | 28.7 TFLOPS | 6.9 TFLOPS |
+| high | 1.2e-3 | 55.6 TFLOPS | 7.5 TFLOPS |
+| default | 7.3e-2 | 137.7 TFLOPS | 8.6 TFLOPS |
+
+1024³ 端到端三档差别不大，因为被 ~171 µs/op 的 Execute 调度开销压住了；算力差异要到
+2048³ 以上才显现。
+
+三档的来历：TPU 矩阵单元原生是 bf16（8 位尾数），没有 f32 乘法器；f32 点积要把每个数拆成
+若干 bf16 分量做多趟乘加，保留几项修正就是几档精度。`DEFAULT` 相当于单趟 bf16 输入 + f32 累加，
+`HIGHEST` 是 bf16x3，误差回到 f32 量级但算力降到 1/4.8、编译时间涨到 10 倍。
+
+### step 2：设备内存常驻
+
+设计（`device_buffer.{h,cc}`）：设备指针仍是**普通可寻址内存**，另用侧表按张量指针记录
+PJRT_Buffer / shape / dtype / host 是否有效。kernel 输入 `ToDevice()`、输出 `SetDevice()`，
+不命中才搬数据；D2H 或 shape/dtype 重解释时才下载。
+
+踩到两个坑，都是"以为 Paddle 只按我们给的地址用内存"导致的：
+
+1. **BestFitAllocator 会切块**：它申请一个 chunk，再从尾部切出子块，kernel 拿到的是
+   `chunk + offset`（实测一个 4 MiB chunk 里出现过 +3 MiB 的指针）。原先返回结构体地址的方案
+   在这种内部指针上直接崩。
+2. **缓存分配器复用已释放指针**：`device_memory_deallocate` 之后 Paddle 可能保留该指针并在下一次
+   请求时直接复用，不再回调 `allocate`——所以包装对象不能 `delete`。现在的实现是释放内容、
+   保留对象、池化复用（后来改成侧表方案后这个问题自然消失）。
+
+另外 `Execute` 是异步的，之前靠 D2H 顺带同步；现在 kernel 不再下载，必须显式 await
+`device_complete_events`，否则测到的是入队时间（曾出现 2048³ 只要 0.14 ms 的假数据）。
+
+### 数据对比（同一台 v5e-1，同日）
+
+| 用例 | step 1（主机暂存） | step 2（设备常驻） | 裸设备 |
+| --- | --- | --- | --- |
+| add 16 MB/张量 | 9.1 GB/s | 142~157 GB/s | 169 GB/s |
+| add 1K 元素热路径 | 420 µs/op | 150~256 µs/op | 171 µs/op（纯 Execute） |
+| matmul 2048³ | 2.86 TFLOPS | 19.9~20.4 TFLOPS | ~28.7 TFLOPS |
+
+剩余差距主要是 **Execute 调度 171 µs/op** 和输出分配/侧表开销；2048³ 已到裸设备的 ~70%，
+1024³ 只有 25%（计算 75 µs，调度 171 µs）。这个地板是 Route A 的固有成本，只能靠
+Custom Engine 把多个算子合成一次 Execute 来消除。
+
+### step 3：runtime 收尾
+
+- `GetDevicesCount` / `GetDevicesList` 读 PJRT 实际设备数（本机 1）；
+- `CreateStream` 修正为 `*stream = nullptr`；
+- `DeviceMemStats` 改为报告 TPU HBM（默认 16 GiB，可用 `PXLA_HBM_BYTES` 覆盖），
+  不再汇报主机内存；
+- `memcpy_d2d` 仍走 host 中转（原生 d2d 需要一次 identity HLO，留到后续）；
+- stream / event 接口仍是空实现（同步语义），多流与异步流水留到 Custom Engine 阶段。
+
+### 下一步
+
+1. 补算子覆盖（`multiply` / `softmax` / `reshape` / `cast` / `concat` ...），先跑通 MLP 推理；
+2. Custom Engine：PIR 子图 → HLO 整图编译，消掉 per-op 的 171 µs；
+3. 训练路径（反向 + optimizer）与多芯片集合通信。

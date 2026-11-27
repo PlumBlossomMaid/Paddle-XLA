@@ -14,7 +14,7 @@
 ~~~text
 benchmarks/
 ├── pjrt_bench.cc      # 直连 PJRT 的微基准：matmul / elementwise / 拷贝 / 编译 / 调度
-├── paddle_e2e.py      # 经 Paddle eager + custom_tpu 插件的端到端基准
+├── paddle_e2e.py      # 经 Paddle eager + tpu 插件的端到端基准
 ├── collect_env.py     # 环境快照（CPU/RAM/OS/libtpu/版本/TPU 环境变量）
 ├── run_all.sh         # 一键跑全套，结果写入 results/<UTC 时间戳>/
 ├── build.sh           # 编译 pjrt_bench

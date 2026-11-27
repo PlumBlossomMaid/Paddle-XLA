@@ -10,7 +10,7 @@
 ┌──────────────────────────────────────────────┐
 │ Paddle Python / PIR 执行器                     │
 ├──────────────────────────────────────────────┤
-│ Paddle custom device 插件 (custom_tpu)         │
+│ Paddle custom device 插件 (tpu)         │
 │   ├── runtime: 设备/流/事件/内存/集合通信        │
 │   ├── kernel 层: OP -> HLO -> PJRT             │
 │   └── (可选) custom engine: 子图 -> HLO         │
@@ -61,13 +61,35 @@
 
 ### 内存模型
 
-Paddle custom device 假设 kernel 可以通过 host 指针直接读写设备内存；而 PJRT_Buffer 是**不透明设备句柄**，TPU 内存不能被 host 直接访问。
+Paddle custom device 假设 kernel 可以直接读写设备内存；而 PJRT_Buffer 是**不透明设备句柄**，TPU 内存不能被 host 直接访问。
 
-方案：自定义 allocator 返回一个包装对象（内含 PJRT_Buffer 或延迟分配状态）；kernel 通过 PJRT 的 BufferFromHostBuffer / ToHostBuffer 完成数据搬运，避免“假装是 host 指针”的误用。
+一个容易踩的细节：Paddle 的 `BestFitAllocator` 会先向插件申请一个 chunk，再从**尾部**切出子块，
+所以 kernel 拿到的常常是 chunk 内部的偏移指针，而且 Paddle 的缓存分配器会把已释放的指针
+直接复用、不再回调 `allocate`。设备指针因此必须是**普通可寻址内存**，不能是结构体地址。
+
+现行方案（`poc/xla-plugin/device_buffer.*`）：
+
+- `device_memory_allocate` 返回普通 host chunk（malloc），并登记 chunk 范围；
+- 以**张量指针为 key** 维护侧表，记录该张量当前的 PJRT_Buffer、shape/dtype、host 是否有效；
+- kernel 输入用 `ToDevice()`（命中缓存则零拷贝，否则上传），输出用 `SetDevice()` 直接接管
+  执行结果，数据留在设备上；
+- 只有 Paddle 显式要求 D2H、或 shape/dtype 重解释时才发生搬运；
+- stream 尚未实现，`Execute` 后同步等待完成事件，保证 eager 语义与计时诚实。
+
+代价：尚未实现真正的异步流水，且 d2d 拷贝仍走 host 中转（需要一次 identity HLO 才能原生做）。
 
 ### executable 缓存
 
-按 (op 类型, 输入 shape, dtype, 属性) 作为 key 缓存编译结果，否则逐 op 重编译不可用。动态 shape 会触发重编译，需要形状特化或 padding 策略。
+按 HLO 文本（等价于 op + shape + dtype + 精度档）缓存编译结果，否则逐 op 重编译不可用。
+实测 4096³ matmul 首次编译 0.6~6.1 s，因此缓存是必需品而不是优化。动态 shape 会触发重编译，
+需要形状特化或 padding 策略。
+
+### 精度策略
+
+TPU 的矩阵单元原生是 bf16，f32 点积由多趟 bf16 拆分模拟，XLA 暴露为
+`DEFAULT` / `HIGH` / `HIGHEST` 三档。默认 `HIGHEST` 与 Paddle 的 f32 语义对齐；
+可通过 `PXLA_MATMUL_PRECISION` 或 `paddle_xla.set_matmul_precision()` 运行时切换，
+三档的实测吞吐与误差见 devlog 与 benchmarks 报告。
 
 ### fallback
 

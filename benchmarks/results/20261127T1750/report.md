@@ -179,3 +179,30 @@ H2D/D2H 是主机通路（Colab 虚拟化主机），与 TPU 的 HBM 带宽不�
 bash scripts/setup_colab.sh          # 装 paddle + 编译插件 + 跑 PoC
 bash benchmarks/run_all.sh           # 全套基准 -> benchmarks/results/<UTC 时间戳>/
 ~~~
+
+## 9. Phase 1 step 2 之后复测（同日，设备内存常驻）
+
+原始数据：`benchmarks/results/20261127T1825/`（`pjrt_bench.json` + `paddle_e2e.json`）。
+
+改动：内核之间不再经主机中转，PJRT buffer 按张量指针常驻；`Execute` 后显式等待完成事件。
+裸设备数字与第 2 节一致（bf16 137~139 TFLOPS、int8 348 TOPS、HBM 516~546 GB/s），变化的是插件路径：
+
+| 用例 | 第 5 节（主机暂存） | step 2 后 | 裸设备 |
+| --- | --- | --- | --- |
+| add 4 MB/张量 | 7.6 GB/s | 47~54 GB/s | — |
+| add 16 MB/张量 | 9.1 GB/s | 142~157 GB/s | 169 GB/s |
+| add 1K 元素热路径 | 420 µs/op | 150~256 µs/op | 171 µs/op（纯 Execute） |
+| matmul 512³ | 0.36 TFLOPS | 0.96~1.04 TFLOPS | — |
+| matmul 1024³ | 1.17 TFLOPS | 6.9~7.0 TFLOPS | — |
+| matmul 2048³ | 2.86 TFLOPS | 19.9~20.4 TFLOPS | ~28.7 TFLOPS |
+| H2D 16 MiB | 21.9 GB/s | 20.9~22.1 GB/s | 21.0 GB/s |
+
+新增归因指标：**纯 Execute 调度 171 µs/op**（`exec_dispatch`，不含任何搬运）。
+把它从端到端时间里扣掉就能对上：
+
+- 2048³：计算 ~0.60 ms + 调度 0.17 ms + 分配/侧表 ~0.07 ms ≈ 0.84 ms（实测 0.84~0.86 ms）；
+- 1024³：计算 ~0.075 ms + 调度 0.17 ms + 其余 ≈ 0.31 ms（实测 0.31 ms）。
+
+结论：step 2 把"搬运瓶颈"消掉了，剩下的地板是逐算子 `Execute` 的 171 µs。
+2048³ 已达到裸设备算力的 ~70%，1024³ 只有 ~25%，小算子基本全是调度开销。
+这决定了下一步优先级：**Custom Engine（子图合并成一次 Execute）比继续补算子更能提升端到端性能**。

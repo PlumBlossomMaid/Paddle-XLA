@@ -26,22 +26,22 @@ void AddKernel(const phi::Context& dev_ctx,
           "add: only equal shapes are supported, broadcasting is not "
           "implemented yet");
 
-  T* out_data = dev_ctx.template Alloc<T>(out);
+  void* allocation = dev_ctx.template Alloc<T>(out);
+  if (out->numel() == 0) {
+    return;
+  }
+
   constexpr PJRT_Buffer_Type kType = PjrtType<T>::kType;
   const std::string mlir = pxla::BuildBinary("add", dims, pxla::ElemName(kType));
-
-  pxla::PjrtRuntime& runtime = pxla::PjrtRuntime::Get();
-  BufferGuard lhs(runtime.Upload(x.data<T>(), dims, kType));
-  BufferGuard rhs(runtime.Upload(y.data<T>(), dims, kType));
-  BufferGuard result(runtime.Run(mlir, {lhs.get(), rhs.get()}));
-
-  runtime.Download(result.get(), out_data, out->numel() * sizeof(T));
+  PJRT_Buffer* result =
+      pxla::PjrtRuntime::Get().Run(mlir, {DeviceOf<T>(x), DeviceOf<T>(y)});
+  AdoptOutput<T>(allocation, result, *out);
 }
 
 }  // namespace custom_kernel
 
 PD_BUILD_PHI_KERNEL(add,
-                    custom_tpu,
+                    tpu,
                     ALL_LAYOUT,
                     custom_kernel::AddKernel,
                     float,

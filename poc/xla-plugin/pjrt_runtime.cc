@@ -113,7 +113,7 @@ void PjrtRuntime::Check(PJRT_Error* error, const char* what) const {
     destroy.error = error;
     api_->PJRT_Error_Destroy(&destroy);
   }
-  PADDLE_THROW(phi::errors::External("custom_tpu: " + std::string(what) +
+  PADDLE_THROW(phi::errors::External("tpu: " + std::string(what) +
                                      " failed: " + message));
 }
 
@@ -121,7 +121,7 @@ PJRT_Buffer* PjrtRuntime::Upload(const void* data,
                                  const std::vector<int64_t>& dims,
                                  PJRT_Buffer_Type type) {
   if (!ok()) {
-    PADDLE_THROW(phi::errors::External("custom_tpu: PJRT runtime unavailable: " +
+    PADDLE_THROW(phi::errors::External("tpu: PJRT runtime unavailable: " +
                                        status_));
   }
 
@@ -197,6 +197,14 @@ PJRT_Buffer* PjrtRuntime::Run(const std::string& mlir,
   args.execute_device = device();
   Check(api_->PJRT_LoadedExecutable_Execute(&args),
         "PJRT_LoadedExecutable_Execute");
+  // Streams are not implemented yet, so kernels are synchronous: wait here
+  // rather than letting results queue up invisibly.
+  if (complete_events[0] != nullptr) {
+    PJRT_Event_Await_Args await{};
+    await.struct_size = PJRT_Event_Await_Args_STRUCT_SIZE;
+    await.event = complete_events[0];
+    Check(api_->PJRT_Event_Await(&await), "PJRT_Event_Await(execute)");
+  }
   return outputs[0];
 }
 
@@ -207,7 +215,7 @@ PJRT_LoadedExecutable* PjrtRuntime::CompileLocked(const std::string& mlir) {
   }
 
   if (getenv("PXLA_DUMP_HLO") != nullptr) {
-    fprintf(stderr, "=== custom_tpu HLO ===\n%s=== end ===\n", mlir.c_str());
+    fprintf(stderr, "=== tpu HLO ===\n%s=== end ===\n", mlir.c_str());
   }
 
   PJRT_Program program{};

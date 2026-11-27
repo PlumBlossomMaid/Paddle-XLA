@@ -11,15 +11,17 @@
 
 产出：docs/feasibility-report.md、poc/pjrt-native、poc/mini-plugin
 
-## Phase 1 — 最小 PoC（下一步）
+## Phase 1 — 最小 PoC（已完成）
 
-- [ ] `custom_tpu` 插件：设备 runtime（alloc / copy / stream / event）
-- [ ] PJRT allocator：把分配结果包装为 PJRT_Buffer
-- [ ] `add`、`matmul` 两个算子走 HLO 编译与执行
-- [ ] `paddle.set_device("custom_tpu")` 下完成 tensor 往返
-- [ ] executable 按 (op, shape, dtype) 缓存
+- [x] `tpu` 插件：设备 runtime（alloc / copy / stream / event）
+- [x] PJRT allocator：设备内存常驻，按指针缓存 PJRT_Buffer（侧表）
+- [x] `add`、`matmul` 两个算子走 HLO 编译与执行
+- [x] `paddle.set_device("tpu")` 下完成 tensor 往返
+- [x] executable 按 HLO 文本缓存（含 dtype / shape / precision）
+- [x] matmul 精度档位运行时可切换（env + ctypes）
 
-验收：Paddle 中创建 custom_tpu tensor，做一次 add/matmul，结果与 CPU 一致。
+验收：Paddle 中创建 tpu tensor，做一次 add/matmul，结果与 CPU 一致。已完成，
+端到端数据见 `benchmarks/results/`。
 
 ## Phase 2 — 核心算子覆盖
 

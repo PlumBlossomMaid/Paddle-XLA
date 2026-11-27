@@ -1,0 +1,157 @@
+{
+  "paddle": "3.3.1",
+  "device": "tpu:0",
+  "matmul_precision": "HIGHEST",
+  "results": [
+    {
+      "name": "paddle_add_cold",
+      "details": "f32 [1024] first call",
+      "value": 187.1692,
+      "unit": "ms"
+    },
+    {
+      "name": "paddle_add_hot",
+      "details": "f32 [1024]",
+      "value": 256.11,
+      "unit": "us"
+    },
+    {
+      "name": "paddle_add_bw",
+      "details": "f32 4 MB/tensor",
+      "value": 46.7193,
+      "unit": "GB/s"
+    },
+    {
+      "name": "paddle_add_ms",
+      "details": "f32 4 MB/tensor",
+      "value": 0.2693,
+      "unit": "ms"
+    },
+    {
+      "name": "paddle_add_bw",
+      "details": "f32 16 MB/tensor",
+      "value": 142.4454,
+      "unit": "GB/s"
+    },
+    {
+      "name": "paddle_add_ms",
+      "details": "f32 16 MB/tensor",
+      "value": 0.3533,
+      "unit": "ms"
+    },
+    {
+      "name": "paddle_matmul_cold",
+      "details": "f32 512^3",
+      "value": 419.6403,
+      "unit": "ms"
+    },
+    {
+      "name": "paddle_matmul",
+      "details": "f32 512^3",
+      "value": 0.9572,
+      "unit": "TFLOPS"
+    },
+    {
+      "name": "paddle_matmul_ms",
+      "details": "f32 512^3",
+      "value": 0.2804,
+      "unit": "ms"
+    },
+    {
+      "name": "paddle_matmul_maxerr",
+      "details": "f32 512^3",
+      "value": 0.0001,
+      "unit": "abs"
+    },
+    {
+      "name": "paddle_matmul_cold",
+      "details": "f32 1024^3",
+      "value": 1132.1604,
+      "unit": "ms"
+    },
+    {
+      "name": "paddle_matmul",
+      "details": "f32 1024^3",
+      "value": 6.9746,
+      "unit": "TFLOPS"
+    },
+    {
+      "name": "paddle_matmul_ms",
+      "details": "f32 1024^3",
+      "value": 0.3079,
+      "unit": "ms"
+    },
+    {
+      "name": "paddle_matmul_maxerr",
+      "details": "f32 1024^3",
+      "value": 0.0002,
+      "unit": "abs"
+    },
+    {
+      "name": "paddle_matmul_cold",
+      "details": "f32 2048^3",
+      "value": 3657.0904,
+      "unit": "ms"
+    },
+    {
+      "name": "paddle_matmul",
+      "details": "f32 2048^3",
+      "value": 19.9192,
+      "unit": "TFLOPS"
+    },
+    {
+      "name": "paddle_matmul_ms",
+      "details": "f32 2048^3",
+      "value": 0.8625,
+      "unit": "ms"
+    },
+    {
+      "name": "paddle_matmul_maxerr",
+      "details": "f32 2048^3",
+      "value": 0.0004,
+      "unit": "abs"
+    },
+    {
+      "name": "paddle_h2d",
+      "details": "f32 16 MiB",
+      "value": 20.8776,
+      "unit": "GB/s"
+    },
+    {
+      "name": "paddle_matmul_prec",
+      "details": "f32 1024^3 highest",
+      "value": 6.8649,
+      "unit": "TFLOPS"
+    },
+    {
+      "name": "paddle_matmul_prec_err",
+      "details": "f32 1024^3 highest",
+      "value": 0.0001,
+      "unit": "abs"
+    },
+    {
+      "name": "paddle_matmul_prec",
+      "details": "f32 1024^3 high",
+      "value": 7.5311,
+      "unit": "TFLOPS"
+    },
+    {
+      "name": "paddle_matmul_prec_err",
+      "details": "f32 1024^3 high",
+      "value": 0.0022,
+      "unit": "abs"
+    },
+    {
+      "name": "paddle_matmul_prec",
+      "details": "f32 1024^3 default",
+      "value": 8.849,
+      "unit": "TFLOPS"
+    },
+    {
+      "name": "paddle_matmul_prec_err",
+      "details": "f32 1024^3 default",
+      "value": 0.1124,
+      "unit": "abs"
+    }
+  ]
+}

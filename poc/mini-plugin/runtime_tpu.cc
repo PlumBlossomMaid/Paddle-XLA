@@ -305,7 +305,7 @@ C_Status ProfilerCollectData(C_Profiler prof,
 
 void InitPlugin(CustomRuntimeParams *params) {
   PADDLE_CUSTOM_RUNTIME_CHECK_VERSION(params);
-  params->device_type = "custom_tpu";
+  params->device_type = "tpu";
   params->sub_device_type = "v0.1";
 
   memset(reinterpret_cast<void *>(params->interface),

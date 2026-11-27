@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "op_common.h"
+#include "precision.h"
 
 namespace custom_kernel {
 
@@ -34,24 +35,29 @@ void MatmulKernel(const phi::Context& dev_ctx,
   const int64_t n = transpose_y ? y_dims[0] : y_dims[1];
   Require(k == y_k, "matmul: contracting dimensions do not match");
 
-  T* out_data = dev_ctx.template Alloc<T>(out);
+  void* allocation = dev_ctx.template Alloc<T>(out);
+  if (out->numel() == 0) {
+    return;
+  }
+
   constexpr PJRT_Buffer_Type kType = PjrtType<T>::kType;
+  // TPU has no native f32 matmul: DEFAULT/HIGH/HIGHEST select how many bf16
+  // correction passes XLA keeps. Configurable at runtime.
+  const char* precision =
+      pxla::MatmulPrecisionName(pxla::GetMatmulPrecision());
   const std::string mlir =
       pxla::BuildMatmul2D(m, k, n, transpose_x, transpose_y,
-                          pxla::ElemName(kType));
+                          pxla::ElemName(kType), precision);
 
-  pxla::PjrtRuntime& runtime = pxla::PjrtRuntime::Get();
-  BufferGuard lhs(runtime.Upload(x.data<T>(), x_dims, kType));
-  BufferGuard rhs(runtime.Upload(y.data<T>(), y_dims, kType));
-  BufferGuard result(runtime.Run(mlir, {lhs.get(), rhs.get()}));
-
-  runtime.Download(result.get(), out_data, out->numel() * sizeof(T));
+  PJRT_Buffer* result =
+      pxla::PjrtRuntime::Get().Run(mlir, {DeviceOf<T>(x), DeviceOf<T>(y)});
+  AdoptOutput<T>(allocation, result, *out);
 }
 
 }  // namespace custom_kernel
 
 PD_BUILD_PHI_KERNEL(matmul,
-                    custom_tpu,
+                    tpu,
                     ALL_LAYOUT,
                     custom_kernel::MatmulKernel,
                     float,

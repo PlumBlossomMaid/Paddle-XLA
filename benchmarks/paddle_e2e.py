@@ -40,7 +40,7 @@ def main():
     parser.add_argument("--json", default="")
     args = parser.parse_args()
 
-    paddle.set_device("custom_tpu")
+    paddle.set_device("tpu")
     results = []
 
     def record(name, details, value, unit):
@@ -100,7 +100,29 @@ def main():
     ms = timed(lambda: paddle.to_tensor(host), warmup=1, iters=5)
     record("paddle_h2d", "f32 16 MiB", len(host) * 4 / (ms * 1e9), "GB/s")
 
-    payload = {"paddle": paddle.__version__, "device": paddle.get_device(), "results": results}
+    # --- precision tiers (accuracy vs throughput) -------------------------
+    sys.path.insert(0, os.path.join(ROOT, "poc", "xla-plugin", "python"))
+    import paddle_xla  # noqa: E402
+
+    dim = 1024
+    lhs = rng.random((dim, dim), dtype="float32")
+    rhs = rng.random((dim, dim), dtype="float32")
+    x = paddle.to_tensor(lhs)
+    y = paddle.to_tensor(rhs)
+    exact = lhs.astype("float64") @ rhs.astype("float64")
+    for tier in ("highest", "high", "default"):
+        with paddle_xla.matmul_precision(tier):
+            ms = timed(lambda: paddle.matmul(x, y), warmup=1, iters=5)
+            err = float(np.max(np.abs(paddle.matmul(x, y).numpy() - exact)))
+        record("paddle_matmul_prec", f"f32 {dim}^3 %s" % tier, 2.0 * dim**3 / (ms * 1e12), "TFLOPS")
+        record("paddle_matmul_prec_err", f"f32 {dim}^3 %s" % tier, err, "abs")
+
+    payload = {
+        "paddle": paddle.__version__,
+        "device": paddle.get_device(),
+        "matmul_precision": paddle_xla.get_matmul_precision(),
+        "results": results,
+    }
     text = json.dumps(payload, indent=2)
     if args.json:
         with open(args.json, "w") as fp:

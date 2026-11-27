@@ -1,17 +1,22 @@
-"""End-to-end check: Paddle eager ops on custom_tpu (PJRT -> libtpu -> TPU).
+"""End-to-end checks for the Paddle TPU plugin.
 
 Usage:
     CUSTOM_DEVICE_ROOT=$(dirname $PWD) python3 tests/test_ops.py
 
-Each op round-trips host -> PJRT_Buffer -> TPU -> host, so a passing run means
-the plugin's allocator, copy path, kernel registration, HLO lowering and
-executable cache all work together.
+Covers the tensor round trip, add, matmul (with transposes) and the runtime
+precision switch. Kernels hand PJRT buffers to each other, so passing tests mean
+data stays on the TPU between ops.
 """
 
+import os
 import sys
 
 import numpy as np
 import paddle
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "python"))
+import paddle_xla  # noqa: E402
 
 
 def check(name, got, expected, rtol=1e-5, atol=1e-5):
@@ -28,9 +33,10 @@ def check(name, got, expected, rtol=1e-5, atol=1e-5):
 
 
 def main():
-    paddle.set_device("custom_tpu")
+    paddle.set_device("tpu")
     print("paddle :", paddle.__version__)
     print("device :", paddle.get_device())
+    print("matmul precision:", paddle_xla.get_matmul_precision())
 
     ok = True
 
@@ -44,11 +50,17 @@ def main():
     b = paddle.to_tensor(np.array([10, 20, 30, 40], dtype="float32"))
     ok &= check("add f32", paddle.add(a, b).numpy(), host + np.array([10, 20, 30, 40]))
 
-    # same shapes exercise the executable cache (no recompile expected)
     c = paddle.to_tensor(np.array([1.5, 2.5, 3.5, 4.5], dtype="float32"))
     ok &= check("add f32 (cache hit)", paddle.add(a, c).numpy(), host + np.array([1.5, 2.5, 3.5, 4.5]))
 
-    # --- add, other shapes/dtypes (cache miss, new executable) -------------
+    # device-resident chain: no D2H between the two ops
+    chained = paddle.add(paddle.add(a, b), c)
+    ok &= check(
+        "add chain f32",
+        chained.numpy(),
+        host + np.array([10, 20, 30, 40]) + np.array([1.5, 2.5, 3.5, 4.5]),
+    )
+
     m = np.arange(6, dtype="float32").reshape(2, 3)
     n = np.arange(6, 6 + 6, dtype="float32").reshape(2, 3)
     ok &= check("add f32 2-D", paddle.add(paddle.to_tensor(m), paddle.to_tensor(n)).numpy(), m + n)
@@ -84,6 +96,41 @@ def main():
         ).numpy(),
         lhs.T @ rhs,
     )
+
+    # --- runtime precision switch -----------------------------------------
+    rng = np.random.default_rng(11)
+    lhs = rng.random((512, 512), dtype="float32")
+    rhs = rng.random((512, 512), dtype="float32")
+    x = paddle.to_tensor(lhs)
+    y = paddle.to_tensor(rhs)
+    exact = lhs.astype("float64") @ rhs.astype("float64")
+
+    errors = {}
+    for name in ("highest", "high", "default"):
+        with paddle_xla.matmul_precision(name):
+            got = paddle.matmul(x, y).numpy()
+        errors[name] = float(np.abs(got - exact).max())
+        print(f"     precision={name:<8} max abs error = {errors[name]:.3e}")
+
+    if errors["highest"] < errors["high"] < errors["default"]:
+        print("OK   precision tiers ordered by accuracy")
+    else:
+        print(f"FAIL precision tiers not ordered: {errors}")
+        ok = False
+
+    if errors["highest"] < 1e-2:
+        print("OK   highest precision matches f32")
+    else:
+        print(f"FAIL highest precision error too large: {errors['highest']}")
+        ok = False
+
+    if errors["default"] < 1.0:
+        print("OK   default precision stays within bf16 tolerance")
+    else:
+        print(f"FAIL default precision error too large: {errors['default']}")
+        ok = False
+
+    print("     precision restored to:", paddle_xla.get_matmul_precision())
 
     print("\nRESULT:", "PASS" if ok else "FAIL")
     return 0 if ok else 1

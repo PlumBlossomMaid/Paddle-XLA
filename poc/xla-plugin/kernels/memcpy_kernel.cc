@@ -12,13 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include <cstring>
+#include <cstdint>
+#include <vector>
 
 #include "op_common.h"
 
-// Phase 1 device memory is host staging memory, so every copy kind is a plain
-// memcpy. Once the allocator hands out real PJRT buffers (Phase 1 step 2),
-// these turn into BufferFromHostBuffer / ToHostBuffer / PJRT copy calls.
+// Device memory is a DeviceBuffer wrapper, so copies go through the host
+// staging path only when Paddle explicitly asks for one. Kernels themselves
+// keep data in PJRT buffers between ops.
+//
+// Device-to-device copies currently round-trip through host memory; a true
+// device-side copy needs an identity HLO execution and is deferred.
 
 namespace custom_kernel {
 
@@ -28,7 +32,11 @@ void MemcpyD2HKernel(const phi::Context& dev_ctx,
                      int dst_place_type,
                      phi::DenseTensor* out) {
   T* out_data = dev_ctx.template HostAlloc<T>(out);
-  std::memcpy(out_data, x.data<T>(), x.numel() * sizeof(T));
+  const size_t bytes = static_cast<size_t>(x.numel()) * sizeof(T);
+  if (bytes == 0) {
+    return;
+  }
+  pxla::ReadHost(x.data<uint8_t>(), out_data, bytes);
 }
 
 template <typename T>
@@ -36,8 +44,12 @@ void MemcpyH2DKernel(const phi::Context& dev_ctx,
                      const phi::DenseTensor& x,
                      int dst_place_type,
                      phi::DenseTensor* out) {
-  T* out_data = dev_ctx.template Alloc<T>(out);
-  std::memcpy(out_data, x.data<T>(), x.numel() * sizeof(T));
+  void* dst = dev_ctx.template Alloc<T>(out);
+  const size_t bytes = static_cast<size_t>(out->numel()) * sizeof(T);
+  if (bytes == 0) {
+    return;
+  }
+  pxla::WriteHost(dst, x.data<T>(), bytes);
 }
 
 template <typename T>
@@ -45,15 +57,21 @@ void MemcpyKernel(const phi::Context& dev_ctx,
                   const phi::DenseTensor& x,
                   int dst_place_type,
                   phi::DenseTensor* out) {
-  T* out_data = dev_ctx.template Alloc<T>(out);
-  std::memcpy(out_data, x.data<T>(), x.numel() * sizeof(T));
+  void* dst = dev_ctx.template Alloc<T>(out);
+  const size_t bytes = static_cast<size_t>(out->numel()) * sizeof(T);
+  if (bytes == 0) {
+    return;
+  }
+  std::vector<uint8_t> staging(bytes);
+  pxla::ReadHost(x.data<uint8_t>(), staging.data(), bytes);
+  pxla::WriteHost(dst, staging.data(), bytes);
 }
 
 }  // namespace custom_kernel
 
 #define PD_REGISTER_MEMCPY(kernel_name, fn)                  \
   PD_BUILD_PHI_KERNEL(kernel_name,                           \
-                      custom_tpu,                            \
+                      tpu,                                   \
                       ALL_LAYOUT,                            \
                       fn,                                    \
                       phi::dtype::float16,                   \

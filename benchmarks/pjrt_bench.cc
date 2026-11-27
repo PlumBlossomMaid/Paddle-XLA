@@ -552,6 +552,35 @@ int main(int argc, char** argv) {
       runtime.Free(buffer);
     }
 
+    // --- pure execute dispatch latency (no upload/download) ----------------
+    {
+      const int64_t numel = 1024;
+      std::vector<float> lhs(numel, 1.0f), rhs(numel, 2.0f);
+      const std::string hlo = pxla::BuildBinary(
+          "add", {numel}, pxla::ElemName(PJRT_Buffer_Type_F32));
+      PJRT_LoadedExecutable* executable = runtime.Compile(hlo);
+      PJRT_Buffer* lhs_buffer =
+          runtime.Upload(lhs.data(), {numel}, PJRT_Buffer_Type_F32);
+      PJRT_Buffer* rhs_buffer =
+          runtime.Upload(rhs.data(), {numel}, PJRT_Buffer_Type_F32);
+      runtime.Exec(executable, {lhs_buffer, rhs_buffer});
+
+      constexpr int kIters = 200;
+      auto start = Clock::now();
+      PJRT_Buffer* output = nullptr;
+      for (int i = 0; i < kIters; ++i) {
+        output = runtime.Exec(executable, {lhs_buffer, rhs_buffer});
+        if (i + 1 < kIters) {
+          runtime.Free(output);
+        }
+      }
+      add_result("exec_dispatch", "add f32 [1024] execute only",
+                 MsSince(start) * 1000.0 / kIters, "us/op");
+      runtime.Free(output);
+      runtime.Free(lhs_buffer);
+      runtime.Free(rhs_buffer);
+    }
+
     // --- per-op dispatch cost (tiny add, full upload+compile-cache+execute) -
     {
       const int64_t numel = 1024;

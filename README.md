@@ -17,7 +17,7 @@ Paddle-XLA 旨在让飞桨（PaddlePaddle）程序可以运行在 Google TPU 等
 Paddle 程序 (eager / PIR 静态图)
         │
         ▼
-PaddleCustomDevice 插件  (device_type = "custom_tpu")
+PaddleCustomDevice 插件  (device_type = "tpu")
         ├── 设备运行时：内存分配 / H2D-D2H 拷贝 / stream / event / profiler
         └── 算子层：  Paddle OP  ──►  StableHLO / HLO  ──►  PJRT 编译  ──►  TPU 执行
                                                         │
@@ -37,13 +37,37 @@ PaddleCustomDevice 插件  (device_type = "custom_tpu")
 ## 已完成的关键验证（2026-11-27）
 
 - ✅ 原生 C++ 通过 **OpenXLA PJRT C API** 直接驱动 libtpu，在 TPU 上编译并执行 StableHLO，`add` 结果正确。
-- ✅ 官方 **paddlepaddle 3.3.1 (cp313)** wheel 自带 custom device 支持，可直接加载自编插件，`get_all_custom_device_type()` 返回 `['custom_tpu']`。
+- ✅ 官方 **paddlepaddle 3.3.1 (cp313)** wheel 自带 custom device 支持，可直接加载自编插件，`get_all_custom_device_type()` 返回 `['tpu']`。
 - ✅ 确认 **第一阶段无需修改 Paddle 源码**（详见 references/vendor-analysis.md）。
-- ✅ **add / matmul 已在 `paddle.set_device("custom_tpu")` 下端到端跑通**（`poc/xla-plugin/`），结果与 numpy 一致。
+- ✅ **add / matmul 已在 `paddle.set_device("tpu")` 下端到端跑通**（`poc/xla-plugin/`），结果与 numpy 一致。
+- ✅ **设备内存常驻**：kernel 之间直接传递 PJRT_Buffer，`add` 端到端 9 → 157 GB/s，2048³ matmul 2.9 → 20.4 TFLOPS。
+- ✅ **matmul 精度档位运行时可切换**（`PXLA_MATMUL_PRECISION` / `paddle_xla.set_matmul_precision`）。
 - ✅ 裸设备算力已实测：**bf16 139 TFLOPS、int8 349 TOPS、f32(HIGHEST) 28.7 TFLOPS**（详见 benchmarks/）。
 
 原始探针代码见 **poc/pjrt-native/**，最小可加载插件见 **poc/mini-plugin/**，
 可用插件见 **poc/xla-plugin/**。
+
+## 用法
+
+~~~python
+import paddle
+paddle.set_device("tpu")
+
+x = paddle.to_tensor([[1.0, 2.0], [3.0, 4.0]])
+y = paddle.matmul(x, x)
+print(y.numpy())
+~~~
+
+f32 matmul 的精度档位（TPU 矩阵单元原生是 bf16，f32 由多趟模拟）：
+
+~~~python
+import paddle_xla                      # poc/xla-plugin/python/paddle_xla.py
+
+paddle_xla.set_matmul_precision("high")   # DEFAULT / HIGH / HIGHEST
+with paddle_xla.matmul_precision("default"):
+    fast = paddle.matmul(x, y)             # 更快，误差约 1e-3
+~~~
+
 
 ## 性能基准
 
@@ -72,7 +96,14 @@ Paddle-XLA/
 ├── poc/
 │   ├── pjrt-native/            # 原生 C++ PJRT -> TPU 最小示例
 │   ├── mini-plugin/            # 最小可加载 custom device 插件
-│   └── xla-plugin/             # custom_tpu 插件：runtime + add/matmul kernel + 测试
+│   └── xla-plugin/             # tpu 插件
+│       ├── pjrt_runtime.*      # PJRT 客户端 / executable 缓存 / 执行
+│       ├── device_buffer.*     # 设备内存侧表（PJRT buffer 常驻）
+│       ├── hlo.h               # StableHLO 生成
+│       ├── precision.*         # matmul 精度档位
+│       ├── kernels/            # add / matmul / memcpy
+│       ├── python/paddle_xla.py# 精度的 Python 接口（ctypes）
+│       └── tests/              # 端到端测试
 ├── benchmarks/                 # 算力/带宽/编译开销基准与结果
 ├── references/
 │   ├── upstream.md             # 参考仓库 + 固定 commit
@@ -98,7 +129,15 @@ bash build.sh          # 自动定位 libtpu 并编译
 cd poc/mini-plugin
 PADDLE_INC=/path/to/site-packages/paddle/include bash build.sh
 CUSTOM_DEVICE_ROOT=$(pwd) python load_check.py
-# 期望输出 custom device types: ['custom_tpu']
+# 期望输出 custom device types: ['tpu']
+~~~
+
+插件端到端验证：
+
+~~~bash
+bash poc/xla-plugin/build.sh
+cd poc/xla-plugin && CUSTOM_DEVICE_ROOT=$(pwd) python3 tests/test_ops.py
+# 期望输出 RESULT: PASS
 ~~~
 
 ## 为什么不像 GPU 厂商那样 fork Paddle？
