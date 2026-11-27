@@ -59,6 +59,11 @@ void SetDevice(void* ptr,
                const std::vector<int64_t>& dims,
                PJRT_Buffer_Type type);
 
+// Shape/dtype of the cached device copy at `ptr`, if there is one.
+bool DeviceShape(const void* ptr,
+                 std::vector<int64_t>* dims,
+                 PJRT_Buffer_Type* type);
+
 // Bytes currently held in PJRT buffers, for device_memory_stats.
 size_t DeviceBytesInUse();
 

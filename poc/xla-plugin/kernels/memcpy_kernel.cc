@@ -19,12 +19,10 @@
 
 #include "op_common.h"
 
-// Device memory is a DeviceBuffer wrapper, so copies go through the host
-// staging path only when Paddle explicitly asks for one. Kernels themselves
-// keep data in PJRT buffers between ops.
-//
-// Device-to-device copies currently round-trip through host memory; a true
-// device-side copy needs an identity HLO execution and is deferred.
+// Device memory lives in PJRT buffers, so device-to-device copies run on the
+// TPU: `add x, 0` with the zero operand supplied as a runtime input, which the
+// compiler cannot fold into an alias. Host staging is only touched by explicit
+// H2D/D2H copies.
 
 namespace custom_kernel {
 
@@ -61,15 +59,23 @@ void MemcpyKernel(const phi::Context& dev_ctx,
                   const phi::DenseTensor& x,
                   int dst_place_type,
                   phi::DenseTensor* out) {
-  void* dst = dev_ctx.template Alloc<T>(out);
-  const size_t bytes = static_cast<size_t>(out->numel()) * sizeof(T);
-  if (bytes == 0) {
+  void* allocation = dev_ctx.template Alloc<T>(out);
+  if (out->numel() == 0) {
     return;
   }
-  if (getenv("PXLA_DEBUG_COPY")) fprintf(stderr, "[tpu] memcpy_d2d %zu\n", bytes);
-  std::vector<uint8_t> staging(bytes);
-  pxla::ReadHost(x.data<uint8_t>(), staging.data(), bytes);
-  pxla::WriteHost(dst, staging.data(), bytes);
+  constexpr PJRT_Buffer_Type kType = PjrtType<T>::kType;
+  const std::vector<int64_t> dims = ShapeOf(*out);
+  if (getenv("PXLA_DEBUG_COPY")) {
+    fprintf(stderr, "[tpu] memcpy_d2d %zu bytes\n",
+            static_cast<size_t>(out->numel()) * sizeof(T));
+  }
+
+  pxla::PjrtRuntime& runtime = pxla::PjrtRuntime::Get();
+  const std::string mlir =
+      pxla::BuildBinary("add", dims, pxla::ElemName(kType));
+  PJRT_Buffer* result = runtime.Run(
+      mlir, {DeviceOf<T>(x), runtime.ZeroBuffer(dims, kType)});
+  AdoptOutput<T>(allocation, result, *out);
 }
 
 }  // namespace custom_kernel

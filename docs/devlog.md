@@ -217,3 +217,16 @@ Custom Engine 把多个算子合成一次 Execute 来消除。
 1. 补算子覆盖（`multiply` / `softmax` / `reshape` / `cast` / `concat` ...），先跑通 MLP 推理；
 2. Custom Engine：PIR 子图 → HLO 整图编译，消掉 per-op 的 171 µs；
 3. 训练路径（反向 + optimizer）与多芯片集合通信。
+
+### 设备内拷贝（d2d）
+
+实现：`memcpy` kernel 和 `C_DeviceInterface.memory_copy_d2d` 都改为在设备上执行
+`add x, zeros`——zeros 作为**运行时输入**（按 shape/dtype 缓存在 `ZeroBuffer()`），
+编译器不能把它折叠成 alias，因此一定产出新的 PJRT buffer；比原来 host 往返少两趟搬运。
+
+实测发现：Paddle eager 的 `paddle.assign(x, y)` / `x.clone()` **不走** d2d 分支，而是
+`memory_copy_d2h` + `memory_copy_h2d`（`PXLA_DEBUG_COPY=1` 可见 d2h/h2d 各一次，d2d 从未触发）。
+也就是说这条 host 中转是 Paddle 自己的选择，不是插件实现问题。要彻底去掉，需要把相邻的
+d2h/h2d 配对（记住最后一次下载的源指针 + 暂存指针，命中时改成设备内拷贝），属于后续优化。
+
+单卡即可完成设备内拷贝，不需要多卡；多卡才涉及 p2p / XCCL。

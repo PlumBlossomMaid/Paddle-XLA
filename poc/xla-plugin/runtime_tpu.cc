@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "device_buffer.h"
+#include "hlo.h"
 #include "paddle/phi/backends/device_ext.h"
 #include "pjrt_runtime.h"
 
@@ -166,6 +167,9 @@ C_Status MemCpyH2D(const C_Device device,
                    void* dst,
                    const void* src,
                    size_t size) {
+  if (std::getenv("PXLA_DEBUG_COPY") != nullptr) {
+    std::cerr << "[tpu] interface memcpy_h2d " << size << std::endl;
+  }
   return Guard([&]() { pxla::WriteHost(dst, src, size); });
 }
 
@@ -173,6 +177,9 @@ C_Status MemCpyD2H(const C_Device device,
                    void* dst,
                    const void* src,
                    size_t size) {
+  if (std::getenv("PXLA_DEBUG_COPY") != nullptr) {
+    std::cerr << "[tpu] interface memcpy_d2h " << size << std::endl;
+  }
   return Guard([&]() { pxla::ReadHost(src, dst, size); });
 }
 
@@ -184,6 +191,22 @@ C_Status MemCpyD2D(const C_Device device,
     std::cerr << "[tpu] interface memcpy_d2d " << size << std::endl;
   }
   return Guard([&]() {
+    // If the source is already on the device we know its shape, so the copy can
+    // run as `add x, 0` on the TPU instead of round-tripping through the host.
+    std::vector<int64_t> dims;
+    PJRT_Buffer_Type type = PJRT_Buffer_Type_F32;
+    if (pxla::DeviceShape(src, &dims, &type)) {
+      const char* elem = pxla::ElemName(type);
+      if (elem != nullptr) {
+        pxla::PjrtRuntime& runtime = pxla::PjrtRuntime::Get();
+        const std::string mlir = pxla::BuildBinary("add", dims, elem);
+        PJRT_Buffer* result = runtime.Run(
+            mlir, {pxla::ToDevice(const_cast<void*>(src), dims, type),
+                   runtime.ZeroBuffer(dims, type)});
+        pxla::SetDevice(dst, result, dims, type);
+        return;
+      }
+    }
     std::vector<uint8_t> staging(size);
     pxla::ReadHost(src, staging.data(), size);
     pxla::WriteHost(dst, staging.data(), size);

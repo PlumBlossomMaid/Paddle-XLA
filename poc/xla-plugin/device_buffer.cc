@@ -181,6 +181,19 @@ void SetDevice(void* ptr,
   g_device_bytes.fetch_add(state.device_bytes, std::memory_order_relaxed);
 }
 
+bool DeviceShape(const void* ptr,
+                 std::vector<int64_t>* dims,
+                 PJRT_Buffer_Type* type) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  auto it = g_states.find(ptr);
+  if (it == g_states.end() || !it->second.device_valid) {
+    return false;
+  }
+  *dims = it->second.dims;
+  *type = it->second.type;
+  return true;
+}
+
 size_t DeviceBytesInUse() {
   return g_device_bytes.load(std::memory_order_relaxed);
 }

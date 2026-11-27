@@ -14,7 +14,11 @@
 
 #include "pjrt_runtime.h"
 
+#include "device_buffer.h"
+
 #include <cstdio>
+#include <cstdint>
+#include <vector>
 
 #include "paddle/phi/core/enforce.h"
 
@@ -235,6 +239,30 @@ PJRT_LoadedExecutable* PjrtRuntime::CompileLocked(const std::string& mlir) {
 
   cache_[mlir] = args.executable;
   return args.executable;
+}
+
+PJRT_Buffer* PjrtRuntime::ZeroBuffer(const std::vector<int64_t>& dims,
+                                     PJRT_Buffer_Type type) {
+  std::string key = std::to_string(static_cast<int>(type));
+  size_t numel = 1;
+  for (int64_t dim : dims) {
+    key += "x" + std::to_string(dim);
+    numel *= static_cast<size_t>(dim);
+  }
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = zeros_.find(key);
+    if (it != zeros_.end()) {
+      return it->second;
+    }
+  }
+  std::vector<uint8_t> zeros(numel * PjrtTypeSize(type), 0);
+  PJRT_Buffer* buffer = Upload(zeros.data(), dims, type);
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    zeros_[key] = buffer;
+  }
+  return buffer;
 }
 
 bool PjrtRuntime::MemoryStats(int64_t* bytes_limit,

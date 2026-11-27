@@ -62,6 +62,11 @@ class PjrtRuntime {
   // the platform does not implement PJRT_Device_MemoryStats.
   bool MemoryStats(int64_t* bytes_limit, int64_t* bytes_in_use) const;
 
+  // A cached all-zero device buffer for (dims, type). Used as the second
+  // operand of `add` to force a real device-side copy instead of an alias.
+  PJRT_Buffer* ZeroBuffer(const std::vector<int64_t>& dims,
+                          PJRT_Buffer_Type type);
+
  private:
   PjrtRuntime();
   void Init();
@@ -76,6 +81,7 @@ class PjrtRuntime {
 
   std::mutex mutex_;
   std::unordered_map<std::string, PJRT_LoadedExecutable*> cache_;
+  std::unordered_map<std::string, PJRT_Buffer*> zeros_;
 };
 
 }  // namespace pxla

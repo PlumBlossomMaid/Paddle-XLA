@@ -45,6 +45,14 @@ template <>
 struct PjrtType<int64_t> {
   static constexpr PJRT_Buffer_Type kType = PJRT_Buffer_Type_S64;
 };
+template <>
+struct PjrtType<phi::dtype::float16> {
+  static constexpr PJRT_Buffer_Type kType = PJRT_Buffer_Type_F16;
+};
+template <>
+struct PjrtType<phi::dtype::bfloat16> {
+  static constexpr PJRT_Buffer_Type kType = PJRT_Buffer_Type_BF16;
+};
 
 inline std::vector<int64_t> ShapeOf(const phi::DenseTensor& tensor) {
   std::vector<int64_t> dims(tensor.dims().size());
