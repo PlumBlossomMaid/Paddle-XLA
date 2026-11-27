@@ -1,0 +1,8 @@
+# build artifacts
+poc/pjrt-native/probe
+poc/mini-plugin/*.so
+third_party/
+build/
+__pycache__/
+*.pyc
+.DS_Store

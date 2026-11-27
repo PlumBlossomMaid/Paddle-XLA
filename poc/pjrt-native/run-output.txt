@@ -1,0 +1,7 @@
+PJRT API version = 0.116 (struct_size=1144)
+client created: 0x5760920cdfb0
+num_devices = 1
+compiled executable: 0x5760921aeaf0
+platform = tpu
+num_outputs=1 num_partitions=1 num_replicas=1
+RESULT add: [11.0, 22.0, 33.0, 44.0]  (expected 11 22 33 44)
