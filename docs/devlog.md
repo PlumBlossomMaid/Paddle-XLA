@@ -537,3 +537,10 @@ lower 里 `ProcessBlock` 把内部 op 全部改写成了带 `AllocatedDenseTenso
 
 下一步建议：照 GCU 的 `gcu_engine_compiler.cc`（538 行）里对 `kernel_ctx` 的处理方式重写
 execute 的输入输出映射，而不是自己猜 vector/标量层级。
+
+### 8. 收尾核对（2026-11-27 19:2x UTC）
+
+- `third_party/` 在 `.gitignore` 里（给 scripts/reproduce.sh 的参考仓库用），导致 glog 的空 stub
+  之前**没被提交**。已移到 `poc/xla-plugin/compat/glog/logging.h`，干净克隆可正常构建。
+- 干净克隆验证：`git clone` → `poc/xla-plugin/build.sh` → `paddle.add` 结果 `[4. 6.]` ✅。
+- 已知小问题：进程退出时偶发 core dump（PJRT 析构阶段），不影响计算结果，暂不处理。
