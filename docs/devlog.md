@@ -421,3 +421,41 @@ MXU 吃不满；而 add/relu 基本就是 171 µs 的调度地板。这两点再
 - 精度（硬）：|Δacc| < 1e-3、预测一致 > 99.9%、max|Δlogit| < 1e-2；
 - 性能（分阶段）：Phase 1 要求 warm 不慢于 torch-tpu 且不回退；Phase 3（Custom Engine 后）
   要求 ≤ torch-tpu 的 1.1 倍。当前 Phase 1 已满足（0.22x）。
+
+---
+
+## 2026-11-27　Custom Engine 起步
+
+### 1. 先量化收益（benchmarks/pjrt_bench 新增 chain_*）
+
+把 MNIST MLP 的 5 个算子（matmul → 广播 add → relu → matmul → 广播 add）分别用
+"5 个 executable 逐算子执行"和"1 个融合 HLO 一次执行"跑：
+
+| 指标 | 值 |
+| --- | --- |
+| 逐算子（5 次 Execute） | 1.024 ms |
+| 融合（1 次 Execute） | **0.212 ms** |
+| 加速 | **4.83x** |
+| 输出差异 | 0（完全一致） |
+| 首次编译 | 666 ms（5 个）vs 1218 ms（1 个） |
+
+这印证了 171 µs/op 的调度地板：融合的收益就是把 5 次 dispatch 压成 1 次。
+
+### 2. 打通"插件注册 PIR pass"这一关
+
+- wheel 里有完整 PIR 头（`paddle/pir/include/**`、`paddle/fluid/pir/**`），但没有 glog 头，
+  而 `pir/include/dialect/shape/utils/dim_expr.h` 只是 `#include "glog/logging.h"`、并未使用。
+  加一个空的 `poc/xla-plugin/third_party/glog/logging.h` 即可编译。
+- `REGISTER_IR_PASS(...)` 从插件 .so 注册进 libpaddle 的全局 pass registry；
+  `FLAGS_enable_custom_engine="tpu_op_marker_pass"` 能真正触发（`engine/tpu_passes.cc`），
+  日志显示模块 region 有 4 个 op，静态图结果正确。
+
+也就是说，**不需要 fork Paddle 也能挂 translate pass**，Custom Engine 的接入路径成立。
+
+### 3. 剩余实现清单
+
+1. marker pass：给可支持的 op 打标记（add/multiply/relu/matmul，静态 shape）；
+2. extract pass：把连续的标记 op 收进 `tpu_engine_op`（带 region，参考 GCU `custom_engine_op.cc`）；
+3. `custom_engine_op_lower`：把 op 的类型改写成 `AllocatedDenseTensorType`、设置 kernel key；
+4. `graph_engine_build`：遍历 region 里的 PIR op → 生成 StableHLO（复用 `hlo.h` 的 emitter）；
+5. `graph_engine_execute`：指令的输入/输出 tensor ↔ PJRT buffer，一次 Execute。

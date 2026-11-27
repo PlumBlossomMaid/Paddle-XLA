@@ -552,6 +552,141 @@ int main(int argc, char** argv) {
       runtime.Free(buffer);
     }
 
+    // --- fused graph vs per-op execution ----------------------------------
+    // The core value of a Custom Engine: five ops in one Execute instead of
+    // five. Shapes follow the MNIST MLP (1000 x 784 -> 128 -> 10).
+    {
+      const int64_t rows = 1000, k1 = 784, hidden = 128, out_dim = 10;
+
+      std::vector<float> x(rows * k1), w1(k1 * hidden), b1(hidden),
+          w2(hidden * out_dim), b2(out_dim);
+      for (size_t i = 0; i < x.size(); ++i) x[i] = 0.5f + (i % 7) * 0.125f;
+      for (size_t i = 0; i < w1.size(); ++i) w1[i] = 0.5f + (i % 5) * 0.125f;
+      for (size_t i = 0; i < b1.size(); ++i) b1[i] = 0.125f * (i % 3);
+      for (size_t i = 0; i < w2.size(); ++i) w2[i] = 0.5f + (i % 3) * 0.125f;
+      for (size_t i = 0; i < b2.size(); ++i) b2[i] = 0.25f * (i % 2);
+
+      const auto dims_x = std::vector<int64_t>{rows, k1};
+      const auto dims_w1 = std::vector<int64_t>{k1, hidden};
+      const auto dims_b1 = std::vector<int64_t>{hidden};
+      const auto dims_w2 = std::vector<int64_t>{hidden, out_dim};
+      const auto dims_b2 = std::vector<int64_t>{out_dim};
+      const auto dims_h = std::vector<int64_t>{rows, hidden};
+      const auto dims_o = std::vector<int64_t>{rows, out_dim};
+      const char* f32 = pxla::ElemName(PJRT_Buffer_Type_F32);
+
+      // Fused: one module, one executable.
+      std::string fused = "module {\n  func.func @main(";
+      fused += "%x: " + pxla::TensorType(dims_x, f32) + ", %w1: " +
+               pxla::TensorType(dims_w1, f32) + ", %b1: " +
+               pxla::TensorType(dims_b1, f32) + ", %w2: " +
+               pxla::TensorType(dims_w2, f32) + ", %b2: " +
+               pxla::TensorType(dims_b2, f32) + ") -> " +
+               pxla::TensorType(dims_o, f32) + " {\n";
+      fused += "    %0 = stablehlo.dot_general %x, %w1, contracting_dims = [1] x [0], precision = [HIGHEST, HIGHEST] : (" +
+               pxla::TensorType(dims_x, f32) + ", " + pxla::TensorType(dims_w1, f32) +
+               ") -> " + pxla::TensorType(dims_h, f32) + "\n";
+      fused += "    %1 = stablehlo.broadcast_in_dim %b1, dims = [1] : (" +
+               pxla::TensorType(dims_b1, f32) + ") -> " + pxla::TensorType(dims_h, f32) + "\n";
+      fused += "    %2 = stablehlo.add %0, %1 : " + pxla::TensorType(dims_h, f32) + "\n";
+      fused += "    %3 = stablehlo.constant dense<0.0> : " + pxla::TensorType(dims_h, f32) + "\n";
+      fused += "    %4 = stablehlo.maximum %2, %3 : " + pxla::TensorType(dims_h, f32) + "\n";
+      fused += "    %5 = stablehlo.dot_general %4, %w2, contracting_dims = [1] x [0], precision = [HIGHEST, HIGHEST] : (" +
+               pxla::TensorType(dims_h, f32) + ", " + pxla::TensorType(dims_w2, f32) +
+               ") -> " + pxla::TensorType(dims_o, f32) + "\n";
+      fused += "    %6 = stablehlo.broadcast_in_dim %b2, dims = [1] : (" +
+               pxla::TensorType(dims_b2, f32) + ") -> " + pxla::TensorType(dims_o, f32) + "\n";
+      fused += "    %7 = stablehlo.add %5, %6 : " + pxla::TensorType(dims_o, f32) + "\n";
+      fused += "    return %7 : " + pxla::TensorType(dims_o, f32) + "\n  }\n}\n";
+
+      auto compile_start = Clock::now();
+      PJRT_LoadedExecutable* fused_exec = runtime.Compile(fused);
+      const double fused_compile_ms = MsSince(compile_start);
+
+      // Per-op: the same five ops as five separate executables.
+      const std::string mm1 = pxla::BuildMatmul2D(rows, k1, hidden, false, false, f32);
+      const std::string add1 = pxla::BuildBroadcastBinary(
+          "add", dims_h, dims_h, dims_b1, f32);
+      const std::string relu = pxla::BuildRelu(dims_h, f32);
+      const std::string mm2 = pxla::BuildMatmul2D(rows, hidden, out_dim, false, false, f32);
+      const std::string add2 = pxla::BuildBroadcastBinary(
+          "add", dims_o, dims_o, dims_b2, f32);
+      compile_start = Clock::now();
+      PJRT_LoadedExecutable* e_mm1 = runtime.Compile(mm1);
+      PJRT_LoadedExecutable* e_add1 = runtime.Compile(add1);
+      PJRT_LoadedExecutable* e_relu = runtime.Compile(relu);
+      PJRT_LoadedExecutable* e_mm2 = runtime.Compile(mm2);
+      PJRT_LoadedExecutable* e_add2 = runtime.Compile(add2);
+      const double perop_compile_ms = MsSince(compile_start);
+
+      PJRT_Buffer* bx = runtime.Upload(x.data(), dims_x, PJRT_Buffer_Type_F32);
+      PJRT_Buffer* bw1 = runtime.Upload(w1.data(), dims_w1, PJRT_Buffer_Type_F32);
+      PJRT_Buffer* bb1 = runtime.Upload(b1.data(), dims_b1, PJRT_Buffer_Type_F32);
+      PJRT_Buffer* bw2 = runtime.Upload(w2.data(), dims_w2, PJRT_Buffer_Type_F32);
+      PJRT_Buffer* bb2 = runtime.Upload(b2.data(), dims_b2, PJRT_Buffer_Type_F32);
+
+      auto run_fused = [&]() {
+        return runtime.Exec(fused_exec, {bx, bw1, bb1, bw2, bb2});
+      };
+      auto run_per_op = [&]() {
+        PJRT_Buffer* h0 = runtime.Exec(e_mm1, {bx, bw1});
+        PJRT_Buffer* h1 = runtime.Exec(e_add1, {h0, bb1});
+        PJRT_Buffer* h2 = runtime.Exec(e_relu, {h1});
+        PJRT_Buffer* h3 = runtime.Exec(e_mm2, {h2, bw2});
+        PJRT_Buffer* h4 = runtime.Exec(e_add2, {h3, bb2});
+        runtime.Free(h0);
+        runtime.Free(h1);
+        runtime.Free(h2);
+        runtime.Free(h3);
+        return h4;
+      };
+
+      PJRT_Buffer* warm = run_fused();
+      runtime.Free(warm);
+      warm = run_per_op();
+      runtime.Free(warm);
+
+      constexpr int kIters = 20;
+      auto start = Clock::now();
+      PJRT_Buffer* out = nullptr;
+      for (int i = 0; i < kIters; ++i) {
+        out = run_fused();
+        if (i + 1 < kIters) runtime.Free(out);
+      }
+      const double fused_ms = MsSince(start) / kIters;
+
+      start = Clock::now();
+      PJRT_Buffer* out2 = nullptr;
+      for (int i = 0; i < kIters; ++i) {
+        out2 = run_per_op();
+        if (i + 1 < kIters) runtime.Free(out2);
+      }
+      const double per_op_ms = MsSince(start) / kIters;
+
+      std::vector<float> a(rows * out_dim), b(rows * out_dim);
+      runtime.Download(out, a.data(), a.size() * 4);
+      runtime.Download(out2, b.data(), b.size() * 4);
+      float max_diff = 0.0f;
+      for (size_t i = 0; i < a.size(); ++i) {
+        max_diff = std::max(max_diff, std::fabs(a[i] - b[i]));
+      }
+
+      add_result("chain_per_op", "5 ops x 5 executes", per_op_ms, "ms");
+      add_result("chain_fused", "5 ops x 1 execute", fused_ms, "ms");
+      add_result("chain_speedup", "fused vs per-op", per_op_ms / fused_ms, "x");
+      add_result("chain_compile_per_op", "5 executables", perop_compile_ms, "ms");
+      add_result("chain_compile_fused", "1 executable", fused_compile_ms, "ms");
+      add_result("chain_max_diff", "fused vs per-op output", max_diff, "abs");
+
+      runtime.Free(out);
+      runtime.Free(out2);
+      runtime.Free(bx);
+      runtime.Free(bw1);
+      runtime.Free(bb1);
+      runtime.Free(bw2);
+      runtime.Free(bb2);
+    }
+
     // --- pure execute dispatch latency (no upload/download) ----------------
     {
       const int64_t numel = 1024;
