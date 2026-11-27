@@ -360,3 +360,36 @@ GetMemoryLayout: type=Tiled, minor_to_major=[0,1], tile=[4,128]
 后续可做分块转置（blocked transpose）优化；它只影响下载，不影响设备内计算。
 
 顺带清理：`result_layout` 那套手写 protobuf 已撤掉（libtpu 忽略的字段不值得留着占空间）。
+
+---
+
+## 2026-11-27　真实模型验收：MNIST MLP（CPU 训练 → TPU 推理）
+
+布局修好后第一次跑真实模型。数据用仓库自带的 `sample_data/mnist_*.csv`
+（20000 训练 / 10000 测试，784→128→10），权重在 CPU 上训 3 个 epoch（Adam），
+再把同一份权重搬到 TPU 做推理，与 CPU 逐元素比对。
+
+| 指标 | 结果 |
+| --- | --- |
+| CPU 准确率 | 0.9448 |
+| TPU 准确率 | 0.9448（完全相同） |
+| 预测一致率 | 100%（冷、热两次与 CPU 都一致） |
+| 最大 logit 差 | 7.6e-06 |
+| 耗时（10000 张） | CPU 95 ms；TPU 冷启动 861 ms / 热态 **20 ms** |
+
+热态 TPU 约为 CPU 的 4.75 倍；冷启动几乎全是首次编译（4 个 kernel），这是编译型后端的正常形状。
+
+分项（1000 张/批，热态）：
+
+| 算子 | 耗时 |
+| --- | --- |
+| matmul 1000×784×128 | 0.32 ms（0.63 TFLOPS） |
+| 广播 add | ~0.29 ms |
+| relu | ~0.25 ms |
+| to_tensor（3 MB H2D） | ~1–2 ms |
+
+matmul 只有 0.63 TFLOPS，远低于 4096³ 的 28.7：形状瘦长（N=128）+ HIGHEST 三趟模拟，
+MXU 吃不满；而 add/relu 基本就是 171 µs 的调度地板。这两点再次说明
+**小算子的端到端瓶颈是 dispatch，不是算力**，Custom Engine 仍是下一个杠杆。
+
+新增 `tests/test_mnist.py`（已在 `setup_colab.sh` 里串上）。

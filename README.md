@@ -50,6 +50,7 @@ PaddleCustomDevice 插件  (device_type = "tpu")
 - ✅ **add / matmul 已在 `paddle.set_device("tpu")` 下端到端跑通**（`poc/xla-plugin/`），结果与 numpy 一致。
 - ✅ **设备内存常驻**：kernel 之间直接传递 PJRT_Buffer，`add` 端到端 9 → 157 GB/s，2048³ matmul 2.9 → 20.4 TFLOPS。
 - ✅ **matmul 精度档位运行时可切换**（`PXLA_MATMUL_PRECISION` / `paddle_xla.set_matmul_precision`）。
+- ✅ **MNIST MLP 端到端对齐**：CPU 训练、TPU 推理，准确率均为 0.9448、预测 100% 一致、最大 logit 差 7.6e-06（热态 20 ms / 10000 张）。
 - ✅ 裸设备算力已实测：**bf16 139 TFLOPS、int8 349 TOPS、f32(HIGHEST) 28.7 TFLOPS**（详见 benchmarks/）。
 
 原始探针代码见 **poc/pjrt-native/**，最小可加载插件见 **poc/mini-plugin/**，
