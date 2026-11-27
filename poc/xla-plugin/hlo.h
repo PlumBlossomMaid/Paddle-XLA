@@ -74,12 +74,17 @@ inline std::string BuildBinary(const char* op,
 }
 
 // 2-D matmul with optional transpose flags, lowered to stablehlo.dot_general.
+//
+// `precision` is passed straight into the StableHLO attribute. TPU lowers f32
+// dot products to bf16 by default, which costs ~3 decimal digits; HIGHEST
+// keeps f32-level accuracy at a throughput cost. Measure both.
 inline std::string BuildMatmul2D(int64_t m,
                                  int64_t k,
                                  int64_t n,
                                  bool transpose_x,
                                  bool transpose_y,
-                                 const char* elem) {
+                                 const char* elem,
+                                 const char* precision = "HIGHEST") {
   const std::vector<int64_t> x_dims =
       transpose_x ? std::vector<int64_t>{k, m} : std::vector<int64_t>{m, k};
   const std::vector<int64_t> y_dims =
@@ -117,8 +122,9 @@ inline std::string BuildMatmul2D(int64_t m,
 
   mlir += "    %" + std::to_string(value_id) +
           " = stablehlo.dot_general " + lhs + ", " + rhs +
-          ", contracting_dims = [1] x [0], precision = [HIGHEST, HIGHEST] : (" +
-          lhs_type + ", " + rhs_type + ") -> " + out_type + "\n";
+          ", contracting_dims = [1] x [0], precision = [" + precision + ", " +
+          precision + "] : (" + lhs_type + ", " + rhs_type + ") -> " +
+          out_type + "\n";
   mlir += "    return %" + std::to_string(value_id) + " : " + out_type +
           "\n  }\n}\n";
   return mlir;

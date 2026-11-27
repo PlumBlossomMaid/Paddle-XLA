@@ -1,0 +1,120 @@
+{
+  "paddle": "3.3.1",
+  "device": "custom_tpu:0",
+  "results": [
+    {
+      "name": "paddle_add_cold",
+      "details": "f32 [1024] first call",
+      "value": 193.2661,
+      "unit": "ms"
+    },
+    {
+      "name": "paddle_add_hot",
+      "details": "f32 [1024]",
+      "value": 420.12,
+      "unit": "us"
+    },
+    {
+      "name": "paddle_add_bw",
+      "details": "f32 4 MB/tensor",
+      "value": 7.614,
+      "unit": "GB/s"
+    },
+    {
+      "name": "paddle_add_ms",
+      "details": "f32 4 MB/tensor",
+      "value": 1.6526,
+      "unit": "ms"
+    },
+    {
+      "name": "paddle_add_bw",
+      "details": "f32 16 MB/tensor",
+      "value": 9.0575,
+      "unit": "GB/s"
+    },
+    {
+      "name": "paddle_add_ms",
+      "details": "f32 16 MB/tensor",
+      "value": 5.5569,
+      "unit": "ms"
+    },
+    {
+      "name": "paddle_matmul_cold",
+      "details": "f32 512^3",
+      "value": 421.0933,
+      "unit": "ms"
+    },
+    {
+      "name": "paddle_matmul",
+      "details": "f32 512^3",
+      "value": 0.3553,
+      "unit": "TFLOPS"
+    },
+    {
+      "name": "paddle_matmul_ms",
+      "details": "f32 512^3",
+      "value": 0.7555,
+      "unit": "ms"
+    },
+    {
+      "name": "paddle_matmul_maxerr",
+      "details": "f32 512^3",
+      "value": 0.0001,
+      "unit": "abs"
+    },
+    {
+      "name": "paddle_matmul_cold",
+      "details": "f32 1024^3",
+      "value": 1072.1717,
+      "unit": "ms"
+    },
+    {
+      "name": "paddle_matmul",
+      "details": "f32 1024^3",
+      "value": 1.1707,
+      "unit": "TFLOPS"
+    },
+    {
+      "name": "paddle_matmul_ms",
+      "details": "f32 1024^3",
+      "value": 1.8344,
+      "unit": "ms"
+    },
+    {
+      "name": "paddle_matmul_maxerr",
+      "details": "f32 1024^3",
+      "value": 0.0002,
+      "unit": "abs"
+    },
+    {
+      "name": "paddle_matmul_cold",
+      "details": "f32 2048^3",
+      "value": 3549.4821,
+      "unit": "ms"
+    },
+    {
+      "name": "paddle_matmul",
+      "details": "f32 2048^3",
+      "value": 2.8567,
+      "unit": "TFLOPS"
+    },
+    {
+      "name": "paddle_matmul_ms",
+      "details": "f32 2048^3",
+      "value": 6.0139,
+      "unit": "ms"
+    },
+    {
+      "name": "paddle_matmul_maxerr",
+      "details": "f32 2048^3",
+      "value": 0.0004,
+      "unit": "abs"
+    },
+    {
+      "name": "paddle_h2d",
+      "details": "f32 16 MiB",
+      "value": 21.8861,
+      "unit": "GB/s"
+    }
+  ]
+}

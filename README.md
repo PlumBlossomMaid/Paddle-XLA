@@ -39,8 +39,23 @@ PaddleCustomDevice 插件  (device_type = "custom_tpu")
 - ✅ 原生 C++ 通过 **OpenXLA PJRT C API** 直接驱动 libtpu，在 TPU 上编译并执行 StableHLO，`add` 结果正确。
 - ✅ 官方 **paddlepaddle 3.3.1 (cp313)** wheel 自带 custom device 支持，可直接加载自编插件，`get_all_custom_device_type()` 返回 `['custom_tpu']`。
 - ✅ 确认 **第一阶段无需修改 Paddle 源码**（详见 references/vendor-analysis.md）。
+- ✅ **add / matmul 已在 `paddle.set_device("custom_tpu")` 下端到端跑通**（`poc/xla-plugin/`），结果与 numpy 一致。
+- ✅ 裸设备算力已实测：**bf16 139 TFLOPS、int8 349 TOPS、f32(HIGHEST) 28.7 TFLOPS**（详见 benchmarks/）。
 
-原始探针代码见 **poc/pjrt-native/**，最小可加载插件见 **poc/mini-plugin/**。
+原始探针代码见 **poc/pjrt-native/**，最小可加载插件见 **poc/mini-plugin/**，
+可用插件见 **poc/xla-plugin/**。
+
+## 性能基准
+
+`benchmarks/` 提供与框架无关的 TPU 微基准（直连 PJRT）和 Paddle 端到端基准，
+用于算力记录与不同硬件的性价比对比：
+
+~~~bash
+bash benchmarks/run_all.sh    # 结果写入 benchmarks/results/<UTC 时间戳>/
+~~~
+
+本次（Colab TPU v5e-1）的完整报告见
+`benchmarks/results/20261127T1750/report.md`，方法学与比较公式见 `benchmarks/README.md`。
 
 ## 仓库结构
 
@@ -52,15 +67,19 @@ Paddle-XLA/
 ├── docs/
 │   ├── feasibility-report.md   # 可行性调研报告
 │   ├── architecture.md         # 架构设计与组件
-│   └── tpu-programming-model.md# 写给 CUDA 工程师的 TPU/XLA 计算模型
+│   ├── tpu-programming-model.md# 写给 CUDA 工程师的 TPU/XLA 计算模型
+│   └── devlog.md               # 逐会话的开发记录（环境/踩坑/决策）
 ├── poc/
 │   ├── pjrt-native/            # 原生 C++ PJRT -> TPU 最小示例
-│   └── mini-plugin/            # 最小可加载 custom device 插件
+│   ├── mini-plugin/            # 最小可加载 custom device 插件
+│   └── xla-plugin/             # custom_tpu 插件：runtime + add/matmul kernel + 测试
+├── benchmarks/                 # 算力/带宽/编译开销基准与结果
 ├── references/
 │   ├── upstream.md             # 参考仓库 + 固定 commit
 │   └── vendor-analysis.md      # MUSA / Iluvatar / Metax / GCU / SDAA 对比
 └── scripts/
-    └── reproduce.sh            # 一键克隆参考仓库（固定 commit）
+    ├── reproduce.sh            # 一键克隆参考仓库（固定 commit）
+    └── setup_colab.sh          # 重建 Colab 开发环境（装 paddle + 编译 + 跑 PoC）
 ~~~
 
 ## 快速验证（需要一台 TPU 机器）

@@ -35,6 +35,10 @@ if [ -n "$PADDLE_INC" ]; then
   echo "== build + load minimal custom device plugin (expects custom_tpu in the list)"
   PADDLE_INC="$PADDLE_INC" bash "$ROOT/poc/mini-plugin/build.sh"
   (cd "$ROOT/poc/mini-plugin" && CUSTOM_DEVICE_ROOT="$PWD" python3 load_check.py)
+
+  echo "== build + test custom_tpu plugin (expects RESULT: PASS)"
+  bash "$ROOT/poc/xla-plugin/build.sh"
+  (cd "$ROOT/poc/xla-plugin" && CUSTOM_DEVICE_ROOT="$PWD" python3 tests/test_ops.py)
 fi
 
 echo "== environment ready"
