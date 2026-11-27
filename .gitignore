@@ -9,3 +9,4 @@ __pycache__/
 poc/xla-plugin/*.so
 benchmarks/build/
 benchmarks/results/*.tmp
+poc/pjrt-native/meminfo
