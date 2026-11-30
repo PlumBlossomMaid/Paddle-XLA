@@ -6,7 +6,6 @@ two clients fighting over the same device.
 """
 
 import json
-import os
 import sys
 import time
 
@@ -18,7 +17,6 @@ def main():
     weights_path, images_path, out_path = sys.argv[1:4]
     weights = np.load(weights_path)
     images = np.load(images_path)
-    labels = None
 
     paddle.set_device("tpu")
     w1 = paddle.to_tensor(weights["w1"])

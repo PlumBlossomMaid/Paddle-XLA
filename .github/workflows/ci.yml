@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  style:
+    name: Python style
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: flake8
+        run: |
+          pip install -q flake8
+          flake8 --config .flake8 .
+
+  hlo-unit:
+    name: HLO emitter unit tests (no TPU)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: build and run
+        run: |
+          g++ -std=c++17 -O1 -Wall \
+            -I poc/xla-plugin -I poc/pjrt-native \
+            poc/xla-plugin/tests/test_hlo.cc -o /tmp/test_hlo
+          /tmp/test_hlo
+
+  build-plugin:
+    name: Compile plugin against paddle wheel
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install paddle (CPU wheel, headers only)
+        run: pip install -q "paddlepaddle==3.3.1"
+      - name: Compile PJRT probe
+        run: LIBTPU_DIR=/tmp bash poc/pjrt-native/build.sh
+      - name: Compile custom device plugin
+        run: LIBTPU_DIR=/tmp bash poc/xla-plugin/build.sh
+      - name: Upload plugin
+        uses: actions/upload-artifact@v4
+        with:
+          name: libpaddle-custom-tpu
+          path: poc/xla-plugin/libpaddle-custom-tpu.so

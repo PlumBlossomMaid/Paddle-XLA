@@ -15,7 +15,6 @@ output at the current stage:
 value is not meaningful yet; see docs/devlog.md section "Custom Engine 起步".
 """
 
-import os
 import sys
 
 import numpy as np

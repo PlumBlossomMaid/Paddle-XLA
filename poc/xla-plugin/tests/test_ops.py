@@ -32,6 +32,24 @@ def check(name, got, expected, rtol=1e-5, atol=1e-5):
     return True
 
 
+def conv1d_ref(x, w, stride=1, padding=0, dilation=1, groups=1):
+    """Naive cross-correlation reference for channel-first 1-D convolution."""
+    n, c, length = x.shape
+    o, cg, k = w.shape
+    xp = np.pad(x, ((0, 0), (0, 0), (padding, padding)))
+    out_len = (length + 2 * padding - dilation * (k - 1) - 1) // stride + 1
+    out = np.zeros((n, o, out_len), dtype=x.dtype)
+    per_group = o // groups
+    for i in range(out_len):
+        for j in range(k):
+            patch = xp[:, :, i * stride + j * dilation]
+            for gi in range(groups):
+                out[:, gi * per_group : (gi + 1) * per_group, i] += (
+                    patch[:, gi * cg : (gi + 1) * cg] @ w[gi * per_group : (gi + 1) * per_group, :, j].T
+                )
+    return out
+
+
 def main():
     paddle.set_device("tpu")
     print("paddle :", paddle.__version__)
@@ -126,6 +144,35 @@ def main():
         "transpose i32 [1,0]",
         paddle.transpose(paddle.to_tensor(i32 * 2).reshape([1, 3]), [1, 0]).numpy(),
         (i32 * 2).reshape(1, 3).T,
+    )
+
+    # --- conv1d ------------------------------------------------------------
+    rng = np.random.default_rng(5)
+    for stride, padding, dilation, groups in [(1, 0, 1, 1), (2, 1, 1, 1), (1, 2, 2, 1), (1, 1, 1, 3)]:
+        conv_x = rng.standard_normal((2, 3, 9)).astype("float32")
+        conv_w = rng.standard_normal((6, 3 // groups, 3)).astype("float32")
+        ok &= check(
+            f"conv1d s{stride} p{padding} d{dilation} g{groups}",
+            paddle.nn.functional.conv1d(
+                paddle.to_tensor(conv_x),
+                paddle.to_tensor(conv_w),
+                stride=stride,
+                padding=padding,
+                dilation=dilation,
+                groups=groups,
+            ).numpy(),
+            conv1d_ref(conv_x, conv_w, stride, padding, dilation, groups),
+        )
+
+    # conv2d with a 1x1 kernel is a pure channel mix, easy to cross-check
+    conv2_x = rng.standard_normal((1, 3, 5, 4)).astype("float32")
+    conv2_w = rng.standard_normal((2, 3, 1, 1)).astype("float32")
+    ok &= check(
+        "conv2d 1x1",
+        paddle.nn.functional.conv2d(
+            paddle.to_tensor(conv2_x), paddle.to_tensor(conv2_w)
+        ).numpy(),
+        np.einsum("nchw,oc->nohw", conv2_x, conv2_w[:, :, 0, 0]),
     )
 
     # --- matmul ------------------------------------------------------------

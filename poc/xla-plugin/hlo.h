@@ -246,6 +246,74 @@ inline std::string BuildAffine(const std::vector<int64_t>& dims,
   return mlir;
 }
 
+// N-d convolution (1-D or 2-D) with channel-first layout (NCL / NCHW).
+//
+// lhs dim_numbers = [b, f, 0(, 1)] and rhs = [o, i, 0(, 1)] because Paddle
+// stores filters as (O, C/groups, K...) while StableHLO expects
+// (spatial..., input feature, output feature).
+inline std::string BuildConv(const std::vector<int64_t>& in_dims,
+                             const std::vector<int64_t>& filter_dims,
+                             const std::vector<int64_t>& out_dims,
+                             const std::vector<int>& strides,
+                             const std::vector<std::pair<int, int>>& pads,
+                             const std::vector<int>& dilations,
+                             int64_t groups,
+                             const char* elem) {
+  const size_t rank = strides.size();
+
+  auto join_ints = [](const std::vector<int>& values) {
+    std::string text;
+    for (size_t i = 0; i < values.size(); ++i) {
+      if (i != 0) {
+        text += ", ";
+      }
+      text += std::to_string(values[i]);
+    }
+    return text;
+  };
+
+  std::string dims_lhs = "[b, f";
+  std::string dims_rhs = "[o, i";
+  std::string dims_out = "[b, f";
+  std::string pad_text;
+  for (size_t i = 0; i < rank; ++i) {
+    dims_lhs += ", " + std::to_string(i);
+    dims_rhs += ", " + std::to_string(i);
+    dims_out += ", " + std::to_string(i);
+    if (i != 0) {
+      pad_text += ", ";
+    }
+    pad_text += "[" + std::to_string(pads[i].first) + ", " +
+                std::to_string(pads[i].second) + "]";
+  }
+  dims_lhs += "]";
+  dims_rhs += "]";
+  dims_out += "]";
+
+  const std::string in_type = TensorType(in_dims, elem);
+  const std::string filter_type = TensorType(filter_dims, elem);
+  const std::string out_type = TensorType(out_dims, elem);
+
+  std::string mlir = "module {\n  func.func @main(%arg0: " + in_type +
+                     ", %arg1: " + filter_type + ") -> " + out_type + " {\n";
+  mlir += "    %0 = stablehlo.convolution(%arg0, %arg1) dim_numbers = " +
+          dims_lhs + "x" + dims_rhs + "->" + dims_out + ", window = {stride = [" +
+          join_ints(strides) + "], pad = [" + pad_text +
+          "], lhs_dilate = [";
+  for (size_t i = 0; i < rank; ++i) {
+    if (i != 0) {
+      mlir += ", ";
+    }
+    mlir += "1";
+  }
+  mlir += "], rhs_dilate = [" + join_ints(dilations) +
+          "]} {batch_group_count = 1 : i64, feature_group_count = " +
+          std::to_string(groups) + " : i64} : (" + in_type + ", " + filter_type +
+          ") -> " + out_type + "\n";
+  mlir += "    return %0 : " + out_type + "\n  }\n}\n";
+  return mlir;
+}
+
 // Permutes dimensions; `perm` maps output axis i to input axis perm[i].
 inline std::string BuildTranspose(const std::vector<int64_t>& in_dims,
                                   const std::vector<int>& perm,

@@ -591,3 +591,32 @@ execute 的输入输出映射，而不是自己猜 vector/标量层级。
 4. 缺口约 15 个 P0/P1 算子（conv1d/conv2d 占一半工作量），其余都是 reduce / 元数据 / elementwise。
 
 这条调研也给 Route A 的定位补了一句实话：**先覆盖算子，再谈性能；验收靠 CPU/TPU 逐层对齐。**
+
+## 2026-11-30　conv1d / conv2d 与 CI
+
+### 1. 卷积：一个 kernel 覆盖 1-D 和 2-D
+
+Paddle 3.x 把 conv 合并成统一 kernel（`strings libpaddle.so | grep '^conv$'`，只有 `conv`），
+签名带 `padding_algorithm`。`kernels/conv_kernel.cc` 直接生成 `stablehlo.convolution`：
+
+- `dim_numbers = [b, f, 0(, 1)]x[o, i, 0(, 1)]->[b, f, 0(, 1)]`
+  （Paddle filter 是 `(O, C/g, K...)`，StableHLO 要 `(spatial..., i, o)`）；
+- `feature_group_count = groups`，因此 HuBERT 的 depthwise conv（`groups=16`）直接可用；
+- `padding_algorithm` 支持 `EXPLICIT`（1 个/2 个值两种写法）、`SAME`、`VALID`。
+
+验证：1-D 四种配置（baseline / stride2+pad1 / dilation2+pad2 / groups=3）与 2-D 两种
+（1×1 通道混合、stride2+groups2）全部与 numpy 参考一致，误差 ≤ 1.2e-7。
+
+### 2. CI：不依赖 TPU 的三层检查
+
+参考 PaddleCustomDevice 各后端（GCU/MLU/IXUCA/SDAA）的做法——它们把 Python 用例和
+风格检查放进 CI，硬件跑在自建 runner 上。我们没有 TPU runner，所以 CI 只覆盖"不需要设备"的部分：
+
+| job | 内容 | 能抓到什么 |
+| --- | --- | --- |
+| `style` | flake8（`.flake8`，忽略 E501） | 语法/未用变量/导入 |
+| `hlo-unit` | 编译并运行 `tests/test_hlo.cc` | HLO emitter 的回归（op 名、维度、类型、perm、conv 参数） |
+| `build-plugin` | `pip install paddlepaddle==3.3.1` + 编译 probe 与插件 | 头文件/ABI 变更导致的编译失败 |
+
+`hlo-unit` 是这次特意加的：它把"生成 MLIR 文本"这件事变成可断言的纯函数测试，
+不需要 TPU、不需要 paddle，几秒钟跑完。TPU 上的真实用例仍由 `tests/test_ops.py` 负责。
