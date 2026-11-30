@@ -620,3 +620,24 @@ Paddle 3.x 把 conv 合并成统一 kernel（`strings libpaddle.so | grep '^conv
 
 `hlo-unit` 是这次特意加的：它把"生成 MLIR 文本"这件事变成可断言的纯函数测试，
 不需要 TPU、不需要 paddle，几秒钟跑完。TPU 上的真实用例仍由 `tests/test_ops.py` 负责。
+
+## 2026-11-30　softmax / gelu 与三个 StableHLO 坑
+
+`softmax`（任意 axis）、`gelu`（erf 精确版 + tanh 近似版）已加入，测试全 PASS。
+踩到的三个坑都值得记：
+
+1. **没有 `stablehlo.exp`，只有 `stablehlo.exponential`**。写完先报 `custom op 'stablehlo.exp' is unknown`。
+2. **没有 `stablehlo.erf`，但 `chlo.erf` 可用**——前提是**必须写结果类型**：
+   `chlo.erf %x : tensor<2x3xf32> -> tensor<2x3xf32>`。漏掉 `-> ...` 会被当成未知 custom op。
+   这个写法是直接看 JAX 的输出得到的：`jit(erf).lower(x).compiler_ir(dialect='stablehlo')`
+   里就是 `chlo.erf`，说明 XLA 的编译管线本身就做 CHLO 合法化。**以后拿不准的 op，先问 JAX 的 IR。**
+3. **`dense<...>` 不认带符号的十六进制浮点**（`-0x1.fffffep+127` 解析失败），负无穷初始化改用
+   `-3.402823466e+38`。
+
+另外两个实现细节：
+
+- `stablehlo.reduce` 用 generic form 最稳（pretty form 的 `applies` 语法版本差异大）；
+- `broadcast_in_dim` 可以直接吃 rank-(n-1) 的 reduce 结果，**不需要先 reshape**，
+  只要 `dims` 列出保留下来的轴即可。
+
+顺带验证了 reduce 的初始化常量必须用标量张量（`tensor<f32>`，不是 `f32`）。

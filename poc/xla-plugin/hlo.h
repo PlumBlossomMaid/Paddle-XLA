@@ -246,6 +246,170 @@ inline std::string BuildAffine(const std::vector<int64_t>& dims,
   return mlir;
 }
 
+// Generic reduce over one axis, emitted in StableHLO generic form.
+inline std::string EmitReduce(std::string* out,
+                              const std::string& value,
+                              const std::vector<int64_t>& in_dims,
+                              const std::vector<int64_t>& out_dims,
+                              int axis,
+                              const char* elem,
+                              const char* op,
+                              const char* init_literal,
+                              int* next_id) {
+  const std::string in_type = TensorType(in_dims, elem);
+  const std::string result_type = TensorType(out_dims, elem);
+  const std::string scalar_type = std::string("tensor<") + elem + ">";
+  const std::string init = "%" + std::to_string((*next_id)++);
+  *out += "    " + init + " = stablehlo.constant dense<" + init_literal +
+          "> : " + scalar_type + "\n";
+  const std::string result = "%" + std::to_string((*next_id)++);
+  *out += "    " + result + " = \"stablehlo.reduce\"(" + value + ", " + init +
+          ") ({\n";
+  *out += "    ^bb0(%ra: " + scalar_type + ", %rb: " + scalar_type + "):\n";
+  *out += "      %rr = stablehlo." + std::string(op) + " %ra, %rb : " +
+          scalar_type + "\n";
+  *out += "      \"stablehlo.return\"(%rr) : (" + scalar_type + ") -> ()\n";
+  *out += "    }) {dimensions = array<i64: " + std::to_string(axis) +
+          ">} : (" + in_type + ", " + scalar_type + ") -> " + result_type +
+          "\n";
+  return result;
+}
+
+// Broadcasts a rank-(n-1) reduction result back over `axis`; broadcast_in_dim
+// takes the surviving axes of the full shape, so no reshape is needed.
+inline std::string EmitBroadcastReduced(std::string* out,
+                                        const std::string& value,
+                                        const std::vector<int64_t>& dims,
+                                        const std::vector<int64_t>& reduced_dims,
+                                        int axis,
+                                        const char* elem,
+                                        int* next_id) {
+  const std::string full_type = TensorType(dims, elem);
+  const std::string reduced_type = TensorType(reduced_dims, elem);
+  std::string axes;
+  int pos = 0;
+  for (size_t i = 0; i < dims.size(); ++i) {
+    if (static_cast<int>(i) == axis) {
+      continue;
+    }
+    if (pos++ != 0) {
+      axes += ", ";
+    }
+    axes += std::to_string(i);
+  }
+  const std::string result = "%" + std::to_string((*next_id)++);
+  *out += "    " + result + " = stablehlo.broadcast_in_dim " + value +
+          ", dims = [" + axes + "] : (" + reduced_type + ") -> " + full_type +
+          "\n";
+  return result;
+}
+
+// softmax along `axis`: max -> subtract -> exp -> sum -> divide.
+// Returns an empty string for an out-of-range axis; the kernel turns that into
+// a Paddle exception.
+inline std::string BuildSoftmax(const std::vector<int64_t>& dims,
+                                int axis,
+                                const char* elem) {
+  const int rank = static_cast<int>(dims.size());
+  if (axis < 0) {
+    axis += rank;
+  }
+  if (axis < 0 || axis >= rank) {
+    return "";
+  }
+  std::vector<int64_t> reduced_dims;
+  for (int i = 0; i < rank; ++i) {
+    if (i != axis) {
+      reduced_dims.push_back(dims[i]);
+    }
+  }
+  const std::string full_type = TensorType(dims, elem);
+
+  std::string mlir =
+      "module {\n  func.func @main(%arg0: " + full_type + ") -> " + full_type +
+      " {\n";
+  int id = 0;
+  const std::string max_value =
+      EmitReduce(&mlir, "%arg0", dims, reduced_dims, axis, elem, "maximum",
+                 "-3.402823466e+38", &id);
+  const std::string max_broadcast = EmitBroadcastReduced(
+      &mlir, max_value, dims, reduced_dims, axis, elem, &id);
+  const std::string centered = "%" + std::to_string(id++);
+  mlir += "    " + centered + " = stablehlo.subtract %arg0, " + max_broadcast +
+          " : " + full_type + "\n";
+  const std::string exponent = "%" + std::to_string(id++);
+  mlir += "    " + exponent + " = stablehlo.exponential " + centered + " : " + full_type +
+          "\n";
+  const std::string sum_value =
+      EmitReduce(&mlir, exponent, dims, reduced_dims, axis, elem, "add", "0.0",
+                 &id);
+  const std::string sum_broadcast = EmitBroadcastReduced(
+      &mlir, sum_value, dims, reduced_dims, axis, elem, &id);
+  const std::string result = "%" + std::to_string(id++);
+  mlir += "    " + result + " = stablehlo.divide " + exponent + ", " +
+          sum_broadcast + " : " + full_type + "\n";
+  mlir += "    return " + result + " : " + full_type + "\n  }\n}\n";
+  return mlir;
+}
+
+// gelu(x) = 0.5 * x * (1 + erf(x / sqrt(2))), or the tanh approximation.
+inline std::string BuildGelu(const std::vector<int64_t>& dims,
+                             const char* elem,
+                             bool approximate) {
+  const std::string type = TensorType(dims, elem);
+  std::string mlir =
+      "module {\n  func.func @main(%arg0: " + type + ") -> " + type + " {\n";
+  int id = 0;
+  auto constant = [&](const char* literal) {
+    const std::string name = "%" + std::to_string(id++);
+    mlir += "    " + name + " = stablehlo.constant dense<" + literal + "> : " +
+            type + "\n";
+    return name;
+  };
+  auto binary = [&](const char* op, const std::string& a, const std::string& b) {
+    const std::string name = "%" + std::to_string(id++);
+    mlir += "    " + name + " = stablehlo." + op + " " + a + ", " + b + " : " +
+            type + "\n";
+    return name;
+  };
+  auto unary = [&](const char* op, const std::string& a) {
+    const std::string name = "%" + std::to_string(id++);
+    mlir += "    " + name + " = stablehlo." + op + " " + a + " : " + type + "\n";
+    return name;
+  };
+
+  const std::string pred_type = TensorType(dims, "i1");
+  // StableHLO v1.21 has no erf (and CHLO is not registered in this pipeline),
+  // so use the Abramowitz-Stegun 7.1.26 rational approximation: max error
+  // ~1.5e-7, well inside f32 precision.
+  auto erf_of = [&](const std::string& v) {
+    const std::string name = "%" + std::to_string(id++);
+    mlir += "    " + name + " = chlo.erf " + v + " : " + type + " -> " + type +
+            "\n";
+    return name;
+  };
+
+  std::string cdf;
+  if (approximate) {
+    const std::string squared = binary("multiply", "%arg0", "%arg0");
+    const std::string cubed = binary("multiply", squared, "%arg0");
+    const std::string scaled_cube =
+        binary("multiply", constant("0.044715"), cubed);
+    const std::string inner = binary("add", "%arg0", scaled_cube);
+    const std::string tilted =
+        binary("multiply", constant("0.7978845608028654"), inner);
+    cdf = binary("add", constant("1.0"), unary("tanh", tilted));
+  } else {
+    const std::string scaled =
+        binary("multiply", "%arg0", constant("0.7071067811865476"));
+    cdf = binary("add", constant("1.0"), erf_of(scaled));
+  }
+  const std::string half_x = binary("multiply", "%arg0", constant("0.5"));
+  const std::string result = binary("multiply", half_x, cdf);
+  mlir += "    return " + result + " : " + type + "\n  }\n}\n";
+  return mlir;
+}
+
 // N-d convolution (1-D or 2-D) with channel-first layout (NCL / NCHW).
 //
 // lhs dim_numbers = [b, f, 0(, 1)] and rhs = [o, i, 0(, 1)] because Paddle

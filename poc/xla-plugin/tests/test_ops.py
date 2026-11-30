@@ -8,6 +8,7 @@ precision switch. Kernels hand PJRT buffers to each other, so passing tests mean
 data stays on the TPU between ops.
 """
 
+import math
 import os
 import sys
 
@@ -173,6 +174,32 @@ def main():
             paddle.to_tensor(conv2_x), paddle.to_tensor(conv2_w)
         ).numpy(),
         np.einsum("nchw,oc->nohw", conv2_x, conv2_w[:, :, 0, 0]),
+    )
+
+    # --- softmax / gelu ----------------------------------------------------
+    logits = rng.standard_normal((3, 5)).astype("float32")
+    for axis in (-1, 0, 1):
+        shifted = logits - logits.max(axis=axis, keepdims=True)
+        expected = np.exp(shifted) / np.exp(shifted).sum(axis=axis, keepdims=True)
+        ok &= check(
+            f"softmax axis={axis}",
+            paddle.nn.functional.softmax(paddle.to_tensor(logits), axis=axis).numpy(),
+            expected,
+        )
+
+    erf = np.vectorize(math.erf)
+    ok &= check(
+        "gelu exact",
+        paddle.nn.functional.gelu(paddle.to_tensor(logits)).numpy(),
+        0.5 * logits * (1.0 + erf(logits / np.sqrt(2.0))),
+    )
+    approx_ref = 0.5 * logits * (
+        1.0 + np.tanh(np.sqrt(2.0 / np.pi) * (logits + 0.044715 * logits ** 3))
+    )
+    ok &= check(
+        "gelu tanh approximation",
+        paddle.nn.functional.gelu(paddle.to_tensor(logits), approximate=True).numpy(),
+        approx_ref,
     )
 
     # --- matmul ------------------------------------------------------------

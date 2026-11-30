@@ -27,6 +27,8 @@ g++ -std=c++17 -O2 -shared -fPIC \
   "$HERE/kernels/scale_kernel.cc" \
   "$HERE/kernels/transpose_kernel.cc" \
   "$HERE/kernels/conv_kernel.cc" \
+  "$HERE/kernels/softmax_kernel.cc" \
+  "$HERE/kernels/gelu_kernel.cc" \
   "$HERE/kernels/memcpy_kernel.cc" \
   "$HERE/engine/tpu_passes.cc" \
   "$HERE/engine/engine_op.cc" \

@@ -92,6 +92,21 @@ int main() {
     ExpectContains(mlir, "rhs_dilate = [1, 2]", "conv2d: dilation");
   }
 
+  {
+    const std::string mlir = pxla::BuildSoftmax({2, 4}, 1, "f32");
+    ExpectContains(mlir, "stablehlo.reduce", "softmax: reduce");
+    ExpectContains(mlir, "stablehlo.exponential", "softmax: exp");
+    ExpectContains(mlir, "stablehlo.divide", "softmax: divide");
+    ExpectContains(mlir, "dimensions = array<i64: 1>", "softmax: axis");
+  }
+  {
+    const std::string mlir = pxla::BuildGelu({4}, "f32", false);
+    ExpectContains(mlir, "chlo.erf", "gelu: erf");
+    const std::string approx = pxla::BuildGelu({4}, "f32", true);
+    ExpectContains(approx, "stablehlo.tanh", "gelu: tanh approximation");
+    ExpectNotContains(approx, "chlo.erf", "gelu: approximation skips erf");
+  }
+
   if (g_failures != 0) {
     std::printf("RESULT: FAIL (%d)\n", g_failures);
     return 1;
