@@ -682,3 +682,23 @@ Paddle 3.x 把 conv 合并成统一 kernel（`strings libpaddle.so | grep '^conv
 
 `matmul` 之类要求紧凑输入的算子会触发 `contiguous`。实现是 `input + 0`
 （零作为运行期输入，编译器无法折叠成别名），避免两个张量共享同一个 PJRT buffer。
+
+## 2026-11-30　可移植性：为 Kaggle / 非 Colab 环境做准备
+
+三处环境假设被去掉，目的是让同一份代码在 Colab（1 chip）、Kaggle（v3-8）、GCP 上都能用：
+
+1. **`build.sh` 探测 PJRT 库**：`PXLA_PJRT_LIB` > `LIBTPU_DIR`（旧参数，兼容 CI）>
+   `python -c "import libtpu"` > glob `/usr/local/lib/python3*/dist-packages/libtpu/libtpu.so`。
+   全失败时仍能编译，只把默认路径写成占位符并提示运行时设置 `PXLA_PJRT_LIB`——
+   这样"没装 libtpu 的机器"也能验证编译正确性。
+2. **设备数守卫**：插件导出 `extern "C" int pxla_tpu_device_count()`，
+   `tests/device_utils.py` 用 ctypes 调它；`tests/test_devices.py` 在单卡时打印
+   `SKIP multi-device collectives` 并返回 PASS。多卡用例以后接进来就不会在单卡环境变红。
+3. **`setup_colab.sh` 参数化**：`PADDLE_VER` / `PYTHON` / `PIP_FLAGS`（Kaggle 无 root 用 `--user`）；
+   无 TPU 时跳过 probe 与设备测试，只做 CPU 可做的检查。
+
+验证：在本容器（v5e-1）整套跑通——probe `[11,22,33,44]`、`test_devices` PASS(skip)、
+`test_ops` PASS、`test_mlp` PASS。
+
+另外记一条 Kaggle 特有的坑：Kaggle 的 TPU 环境默认给 TF/JAX，**同一个进程里 import
+jax/tensorflow 会和我们的 custom device 抢 PJRT client**，测试脚本必须避免，必要时拆子进程。

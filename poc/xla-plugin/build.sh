@@ -2,7 +2,9 @@
 # Builds the TPU plugin (runtime + PJRT glue + kernels).
 #
 # Usage: bash build.sh
-# Env:   PADDLE_INC / PADDLE_LIB_DIR / LIBTPU_DIR override auto-detection.
+# Env:   PADDLE_INC / PADDLE_LIB_DIR / PADDLE_LIBS_DIR override auto-detection.
+#        PXLA_PJRT_LIB  full path to a PJRT plugin (default: libtpu.so)
+#        LIBTPU_DIR     legacy knob, interpreted as <dir>/libtpu.so
 set -eo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -10,7 +12,25 @@ PADDLE_ROOT=$(python3 -c 'import os, paddle; print(os.path.dirname(paddle.__file
 PADDLE_INC=${PADDLE_INC:-$PADDLE_ROOT/include}
 PADDLE_LIB_DIR=${PADDLE_LIB_DIR:-$PADDLE_ROOT/base}
 PADDLE_LIBS_DIR=${PADDLE_LIBS_DIR:-$PADDLE_ROOT/libs}
-LIBTPU_DIR=${LIBTPU_DIR:-$(python3 -c 'import os, libtpu; print(os.path.dirname(libtpu.__file__))')}
+
+# Resolve the PJRT plugin path without assuming a specific Python version or
+# site-packages layout: explicit env > importable package > glob > placeholder.
+PJRT_LIB=${PXLA_PJRT_LIB:-}
+if [ -z "$PJRT_LIB" ] && [ -n "${LIBTPU_DIR:-}" ]; then
+  PJRT_LIB="$LIBTPU_DIR/libtpu.so"
+fi
+if [ -z "$PJRT_LIB" ]; then
+  PJRT_LIB=$(python3 -c 'import os, libtpu; print(os.path.join(os.path.dirname(libtpu.__file__), "libtpu.so"))' 2>/dev/null || true)
+fi
+if [ -z "$PJRT_LIB" ]; then
+  PJRT_LIB=$(ls /usr/local/lib/python3*/dist-packages/libtpu/libtpu.so 2>/dev/null | head -1 || true)
+fi
+if [ -z "$PJRT_LIB" ]; then
+  PJRT_LIB=/nonexistent/libtpu.so
+  echo "!! libtpu.so not found. The plugin will still build, but at runtime you must"
+  echo "   set PXLA_PJRT_LIB=/path/to/libtpu.so (or another PJRT plugin)." >&2
+fi
+echo "== PJRT plugin default: $PJRT_LIB"
 
 g++ -std=c++17 -O2 -shared -fPIC \
   -I"$PADDLE_INC" -I"$HERE" -I"$HERE/../pjrt-native" -I"$HERE/compat" \
@@ -35,7 +55,7 @@ g++ -std=c++17 -O2 -shared -fPIC \
   "$HERE/engine/tpu_passes.cc" \
   "$HERE/engine/engine_op.cc" \
   -o "$HERE/libpaddle-custom-tpu.so" \
-  -DPXLA_DEFAULT_PJRT_LIB="\"$LIBTPU_DIR/libtpu.so\"" \
+  -DPXLA_DEFAULT_PJRT_LIB="\"$PJRT_LIB\"" \
   -L"$PADDLE_LIB_DIR" -l:libpaddle.so \
   -Wl,-rpath,"$PADDLE_LIB_DIR" -Wl,-rpath,"$PADDLE_LIBS_DIR" \
   -ldl

@@ -17,7 +17,9 @@ import paddle
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "python"))
+sys.path.insert(0, HERE)
 import paddle_xla  # noqa: E402
+from device_utils import num_devices  # noqa: E402
 
 
 def check(name, got, expected, rtol=1e-5, atol=1e-5):
@@ -55,6 +57,7 @@ def main():
     paddle.set_device("tpu")
     print("paddle :", paddle.__version__)
     print("device :", paddle.get_device())
+    print("devices:", num_devices())
     print("matmul precision:", paddle_xla.get_matmul_precision())
 
     ok = True

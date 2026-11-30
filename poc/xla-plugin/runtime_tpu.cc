@@ -442,3 +442,9 @@ int pxla_device_memory_stats(long long* bytes_limit, long long* bytes_in_use) {
 }
 
 }  // extern "C"
+
+// Exported for Python-side guards: how many devices the PJRT client sees.
+// A single-chip VM returns 1, so multi-device checks can skip instead of fail.
+extern "C" int pxla_tpu_device_count() {
+  return pxla::PjrtRuntime::Get().num_devices();
+}

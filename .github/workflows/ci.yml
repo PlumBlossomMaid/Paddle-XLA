@@ -48,7 +48,7 @@ jobs:
       # The native probe links against libtpu.so, which only exists on a TPU
       # host; the plugin dlopen()s it at runtime, so it compiles anywhere.
       - name: Compile custom device plugin
-        run: LIBTPU_DIR=/tmp bash poc/xla-plugin/build.sh
+        run: PXLA_PJRT_LIB=/tmp/libtpu.so bash poc/xla-plugin/build.sh
       - name: Upload plugin
         uses: actions/upload-artifact@v4
         with:
