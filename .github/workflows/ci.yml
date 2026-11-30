@@ -45,8 +45,8 @@ jobs:
           python-version: "3.11"
       - name: Install paddle (CPU wheel, headers only)
         run: pip install -q "paddlepaddle==3.3.1"
-      - name: Compile PJRT probe
-        run: LIBTPU_DIR=/tmp bash poc/pjrt-native/build.sh
+      # The native probe links against libtpu.so, which only exists on a TPU
+      # host; the plugin dlopen()s it at runtime, so it compiles anywhere.
       - name: Compile custom device plugin
         run: LIBTPU_DIR=/tmp bash poc/xla-plugin/build.sh
       - name: Upload plugin
