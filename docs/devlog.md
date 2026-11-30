@@ -561,9 +561,17 @@ execute 的输入输出映射，而不是自己猜 vector/标量层级。
 
 1. **带属性的 phi kernel 能走同一套注册宏**。`scale` 的参数是 `phi::Scalar` / `bool`，
    CAPI 层有 `PD_Attr<phi::capi::Scalar>` 特化，编译与派发都正常。
-2. **`transpose` 暂时卡在属性类型上**：其 phi 签名是 `const std::vector<int>&`，
-   而 CAPI 只特化了 `std::vector<int64_t>`。要么补一个 `PD_Attr<std::vector<int>>` 特化，
-   要么改用 int64 属性重载。这是下一个最容易补的算子。
+2. **`transpose` 的属性类型本来就能过**：最初以为 CAPI 只特化了 `std::vector<int64_t>`，
+   实际上 `int` 就是 `int32_t`，`PD_Attr<std::vector<int32_t>>` 已经存在，直接注册即可。
+   `transpose` 随后作为第 4 个新算子加入（见下）。
 
 测试：`test_ops.py` 增加 7 条断言（广播、i32、跨算子链、scale 两种 bias 顺序），全 PASS；
 `test_mlp.py` 回归 PASS（max abs err 2.75e-06，5 op 1.74 ms/iter）。
+
+### transpose（同日）
+
+`kernels/transpose_kernel.cc` + `hlo.h::BuildTranspose`：支持任意维度置换（f32/f64/i32/i64），
+校验 perm 是合法排列。这样 attention 里常见的 `[B, H, T, D] <-> [B, T, H, D]` 就能走了。
+测试：3-D `[2,0,1]` 与 i32 2-D 各一条，全 PASS。
+
+当前算子清单（Route A）：`add` `subtract` `multiply` `divide` `scale` `relu` `transpose` `matmul`。

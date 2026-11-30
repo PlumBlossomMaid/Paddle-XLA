@@ -115,6 +115,19 @@ def main():
         (m + 1.0) * 2.0,
     )
 
+    # --- transpose ---------------------------------------------------------
+    cube = np.arange(24, dtype="float32").reshape(2, 3, 4)
+    ok &= check(
+        "transpose 3-D [2,0,1]",
+        paddle.transpose(paddle.to_tensor(cube), [2, 0, 1]).numpy(),
+        cube.transpose(2, 0, 1),
+    )
+    ok &= check(
+        "transpose i32 [1,0]",
+        paddle.transpose(paddle.to_tensor(i32 * 2).reshape([1, 3]), [1, 0]).numpy(),
+        (i32 * 2).reshape(1, 3).T,
+    )
+
     # --- matmul ------------------------------------------------------------
     lhs = np.arange(6, dtype="float32").reshape(2, 3)
     rhs = np.arange(6, dtype="float32").reshape(3, 2)

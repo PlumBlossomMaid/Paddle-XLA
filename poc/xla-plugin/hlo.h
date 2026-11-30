@@ -246,6 +246,32 @@ inline std::string BuildAffine(const std::vector<int64_t>& dims,
   return mlir;
 }
 
+// Permutes dimensions; `perm` maps output axis i to input axis perm[i].
+inline std::string BuildTranspose(const std::vector<int64_t>& in_dims,
+                                  const std::vector<int>& perm,
+                                  const char* elem) {
+  std::vector<int64_t> out_dims(in_dims.size());
+  for (size_t i = 0; i < perm.size(); ++i) {
+    out_dims[i] = in_dims[perm[i]];
+  }
+  std::string axes;
+  for (size_t i = 0; i < perm.size(); ++i) {
+    if (i != 0) {
+      axes += ", ";
+    }
+    axes += std::to_string(perm[i]);
+  }
+  const std::string in_type = TensorType(in_dims, elem);
+  const std::string out_type = TensorType(out_dims, elem);
+  std::string mlir =
+      "module {\n  func.func @main(%arg0: " + in_type + ") -> " + out_type +
+      " {\n";
+  mlir += "    %0 = stablehlo.transpose %arg0, dims = [" + axes + "] : (" +
+          in_type + ") -> " + out_type + "\n";
+  mlir += "    return %0 : " + out_type + "\n  }\n}\n";
+  return mlir;
+}
+
 // relu(x) = maximum(x, 0)
 inline std::string BuildRelu(const std::vector<int64_t>& dims,
                              const char* elem) {
