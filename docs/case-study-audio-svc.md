@@ -110,3 +110,48 @@ f(jnp.ones((64, 1024), jnp.float32)).block_until_ready()
 音频项目最容易失败的环节不是"算子没实现"，而是"实现了但数值不对"。
 建议沿用本仓库 `tests/test_mlp.py` 的做法：**CPU 训练权重 → TPU 推理 → 逐层对比**，
 把每一段的误差预算写死（例如声码器 max abs err < 1e-4），再谈性能。
+
+## 8. 附：声码器训练（NSF-HiFiGAN 类）单独评估
+
+社区对"自己训声码器"的需求一直存在（新数据集、新采样率、新音色），而声码器恰好是
+**小模型 + 全静态 shape + 纯卷积**，比大模型更适合 TPU。但它的算子面比 SVC 主模型更宽。
+
+### 8.1 结构画像（以 NSF-HiFiGAN / OpenVPI 系为准）
+
+| 组件 | 关键算子 | TPU 适配 |
+| --- | --- | --- |
+| 上采样 | `ConvTranspose1d`（stride 8/8/2/2） | 可降为 conv + 反向 padding，XLA 支持；需自己写 kernel |
+| 残差块 MRF | 膨胀 `Conv1d`（dilation 1/3/5）× 多 kernel size | 与 conv1d 同一实现，dilation 参数化即可 |
+| 激活 | `LeakyReLU` / `Snake`（`x + sin²(αx)/α`） | elementwise；Snake 需要 `sin` `pow` `divide` |
+| 归一化 | `weight_norm` | 训练期是重参数化（hook），不产生额外算子 |
+| NSF 源 | `sin(2π·cumsum(f0)/sr)` | **`cumsum` 是硬骨头**，见 8.3 |
+| 判别器 | MPD/MSD：`Conv2d` + `LeakyReLU` | 与 conv2d 共用实现 |
+| 损失 | mel L1、feature matching、adv、**MR-STFT** | STFT 走 `stablehlo.fft`（已验证可用） |
+
+### 8.2 可行性判断
+
+**可行，但工作量集中在三处**，按风险排序：
+
+1. `conv_transpose1d`：XLA 没有独立的 transpose-conv 指令，要拆成 conv + 反向空间维 + 输出裁剪。
+   正确性容易验证（对比 CPU），性能一般（TPU 上 transpose conv 不是 MXU 的甜点）。
+2. `cumsum`：StableHLO 无原生前缀和。两条路——
+   - 乘三角矩阵：O(T²) 显存，T=44100 时不可行；
+   - `stablehlo.while` 沿时间轴迭代：显存 O(T)，但每步只有 O(B·C) 的工作量，**完全喂不饱 MXU**，
+     在 TPU 上会非常慢。JAX 用 `associative_scan` 缓解，我们得在 kernel 里实现树形扫描。
+3. `stft` 损失：FFT 本身没问题（0.05 ms 级），但要做 framing + window + `complex64` 视图 +
+   `abs`/`log`，是"中等难度、容易对不齐数值"的一类工作。
+
+### 8.3 一个务实的分层建议
+
+- **第一层（可先做）**：mel L1 + feature matching + adversarial，不做 MR-STFT。
+  这样训练图里没有 FFT，也没有 complex 类型，算子面缩到 conv/转置卷积/激活/归一化。
+- **第二层**：加 MR-STFT 损失。FFT 已验证可用，纯增量工作。
+- **第三层**：NSF 源模块。若 `cumsum` 在 TPU 上性价比太差，可以退化为
+  "F0 在 dataloader 侧预积分成相位"（训练时相位只依赖 GT F0，不需要梯度回传），
+  这样图里只需要 `sin`，不需要 `cumsum`。**这是最值得先验证的近似。**
+
+### 8.4 收益判断
+
+声码器训练在单卡 GPU 上通常几小时到一天，属于"短任务"。TPU 的优势是吞吐/性价比，
+对小模型短任务的吸引力不如大模型明显；但如果目标是"批量为多个数据集训声码器"，
+TPU 的吞吐优势就成立了。**结论：值得做，优先级排在 conv1d 之后、主模型之前。**
