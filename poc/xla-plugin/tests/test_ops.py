@@ -202,6 +202,62 @@ def main():
         approx_ref,
     )
 
+    # --- layer_norm --------------------------------------------------------
+    def layer_norm_ref(x, gamma, beta, eps, axis):
+        axis %= x.ndim
+        dims = tuple(range(axis, x.ndim))
+        mean = x.mean(axis=dims, keepdims=True)
+        var = x.var(axis=dims, keepdims=True)
+        normalized = (x - mean) / np.sqrt(var + eps)
+        shape = [1] * axis + list(x.shape[axis:])
+        return normalized * gamma.reshape(shape) + beta.reshape(shape)
+
+    hidden = rng.standard_normal((2, 3, 4)).astype("float32")
+    for norm_axis in (-1, 1):
+        layer = paddle.nn.LayerNorm(hidden.shape[norm_axis:], epsilon=1e-5)
+        ok &= check(
+            f"layer_norm axis={norm_axis}",
+            layer(paddle.to_tensor(hidden)).numpy(),
+            layer_norm_ref(
+                hidden, layer.weight.numpy(), layer.bias.numpy(), 1e-5, norm_axis
+            ),
+        )
+
+    plain = paddle.nn.LayerNorm(4, weight_attr=False, bias_attr=False)
+    ok &= check(
+        "layer_norm without affine",
+        plain(paddle.to_tensor(hidden)).numpy(),
+        layer_norm_ref(
+            hidden, np.ones(4, dtype="float32"), np.zeros(4, dtype="float32"), 1e-5, -1
+        ),
+    )
+
+    # --- block chain: conv -> layer_norm -> gelu -> matmul -> softmax -------
+    block_x = rng.standard_normal((1, 8, 16)).astype("float32")
+    block_w = rng.standard_normal((16, 8, 3)).astype("float32")
+    proj = rng.standard_normal((16, 16)).astype("float32")
+    conv_out = conv1d_ref(block_x, block_w, 1, 0, 1, 1)
+    ln_b = layer_norm_ref(
+        conv_out,
+        np.ones(conv_out.shape[1:], dtype="float32"),
+        np.zeros(conv_out.shape[1:], dtype="float32"),
+        1e-5,
+        1,
+    )
+    erf_v = np.vectorize(math.erf)
+    g_b = 0.5 * ln_b * (1.0 + erf_v(ln_b / np.sqrt(2.0)))
+    logits_b = np.einsum("nct,cd->ntd", g_b, proj)
+    e_b = np.exp(logits_b - logits_b.max(axis=-1, keepdims=True))
+    soft_b = e_b / e_b.sum(axis=-1, keepdims=True)
+
+    t = paddle.to_tensor(block_x)
+    t = paddle.nn.functional.conv1d(t, paddle.to_tensor(block_w))
+    t = paddle.nn.functional.layer_norm(t, t.shape[1:])
+    t = paddle.nn.functional.gelu(t)
+    t = paddle.matmul(t.transpose([0, 2, 1]), paddle.to_tensor(proj))
+    ok &= check("block chain conv-ln-gelu-matmul-softmax",
+                paddle.nn.functional.softmax(t, axis=-1).numpy(), soft_b)
+
     # --- matmul ------------------------------------------------------------
     lhs = np.arange(6, dtype="float32").reshape(2, 3)
     rhs = np.arange(6, dtype="float32").reshape(3, 2)

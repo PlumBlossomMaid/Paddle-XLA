@@ -74,10 +74,42 @@ inline void Require(bool condition, const std::string& message) {
   }
 }
 
+// Paddle hands back views (transpose shares the base buffer and only changes
+// strides), so compact data has to be materialised before use.
+inline bool IsCompact(const phi::DenseTensor& tensor) {
+  const std::vector<int64_t> dims = ShapeOf(tensor);
+  const auto& strides = tensor.strides();
+  int64_t expected = 1;
+  for (int i = static_cast<int>(dims.size()) - 1; i >= 0; --i) {
+    if (strides[i] != expected) {
+      return false;
+    }
+    expected *= dims[i];
+  }
+  return true;
+}
+
 // Device handle for an input tensor; uploads only if the data is host-resident.
 template <typename T>
 PJRT_Buffer* DeviceOf(const phi::DenseTensor& tensor) {
-  return pxla::ToDevice(DataOf(tensor), ShapeOf(tensor), PjrtType<T>::kType);
+  constexpr PJRT_Buffer_Type kType = PjrtType<T>::kType;
+  const std::vector<int64_t> dims = ShapeOf(tensor);
+  if (IsCompact(tensor)) {
+    return pxla::ToDevice(DataOf(tensor), dims, kType);
+  }
+
+  std::vector<int64_t> base_dims;
+  Require(pxla::DeviceShape(DataOf(tensor), &base_dims),
+          "non-contiguous view has no device buffer");
+  const auto& strides = tensor.strides();
+  std::vector<int64_t> stride_values(dims.size());
+  for (size_t i = 0; i < dims.size(); ++i) {
+    stride_values[i] = strides[i];
+  }
+  const std::string mlir = pxla::BuildStridedGather(
+      base_dims, dims, stride_values, pxla::ElemName(kType));
+  return pxla::PjrtRuntime::Get().Run(
+      mlir, {pxla::ToDevice(DataOf(tensor), base_dims, kType)}, dims, kType);
 }
 
 // Hands a kernel result to the allocation Paddle owns: the data stays in a

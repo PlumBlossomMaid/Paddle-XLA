@@ -107,6 +107,29 @@ int main() {
     ExpectNotContains(approx, "chlo.erf", "gelu: approximation skips erf");
   }
 
+  {
+    const std::string mlir = pxla::BuildLayerNorm({2, 3, 4}, 1, 1e-5, true, true, "f32");
+    ExpectContains(mlir, "tensor<2x12xf32>", "layer_norm: flattened");
+    ExpectContains(mlir, "rsqrt", "layer_norm: rstd");
+    ExpectContains(mlir, "dims = [1]", "layer_norm: affine broadcast");
+  }
+  {
+    const std::string mlir = pxla::BuildMatmulBatched(
+        1, 14, 16, 16, {1, 14, 16}, {16, 16}, false, false, false, {1, 14, 16},
+        "f32", "HIGHEST");
+    ExpectContains(mlir, "contracting_dims = [2] x [0]", "matmul: 3D x 2D");
+    const std::string batched = pxla::BuildMatmulBatched(
+        6, 4, 8, 4, {2, 3, 4, 8}, {2, 3, 8, 4}, false, false, true, {2, 3, 4, 4},
+        "f32", "HIGHEST");
+    ExpectContains(batched, "batching_dims = [0] x [0]", "matmul: batched");
+  }
+  {
+    const std::string mlir = pxla::BuildStridedGather({2, 3, 4}, {2, 4, 3}, {12, 1, 4}, "f32");
+    ExpectContains(mlir, "stablehlo.gather", "view: gather");
+    ExpectContains(mlir, "stablehlo.iota", "view: iota indices");
+    ExpectContains(mlir, "index_vector_dim = 3", "view: index vector");
+  }
+
   if (g_failures != 0) {
     std::printf("RESULT: FAIL (%d)\n", g_failures);
     return 1;

@@ -49,6 +49,9 @@ void WriteHost(void* ptr, const void* src, size_t size);
 void ReadHost(const void* ptr, void* dst, size_t size);
 
 // Returns a device buffer matching dims/type, uploading from host if needed.
+// Cached shape of a device buffer, for reinterpreting views.
+bool DeviceShape(void* ptr, std::vector<int64_t>* dims);
+
 PJRT_Buffer* ToDevice(void* ptr,
                       const std::vector<int64_t>& dims,
                       PJRT_Buffer_Type type);

@@ -246,6 +246,97 @@ inline std::string BuildAffine(const std::vector<int64_t>& dims,
   return mlir;
 }
 
+// Batched matmul. Two shapes are handled:
+//   * y is 2-D: flatten x's leading dims, do one 2-D dot, reshape back;
+//   * y has the same leading dims as x: one dot_general over batch dims.
+// Transposes apply to the last two dims of each operand.
+inline std::string BuildMatmulBatched(int64_t batch,
+                                      int64_t m,
+                                      int64_t k,
+                                      int64_t n,
+                                      const std::vector<int64_t>& x_dims,
+                                      const std::vector<int64_t>& y_dims,
+                                      bool transpose_x,
+                                      bool transpose_y,
+                                      bool y_batched,
+                                      const std::vector<int64_t>& out_dims,
+                                      const char* elem,
+                                      const char* precision) {
+  const std::string x_type = TensorType(x_dims, elem);
+  const std::string y_type = TensorType(y_dims, elem);
+  const std::string out_type = TensorType(out_dims, elem);
+  const std::string lhs_type = TensorType({batch, m, k}, elem);
+  const std::string rhs_type = TensorType({batch, k, n}, elem);
+  const std::string plain_rhs_type = TensorType({k, n}, elem);
+  const std::string batched_type = TensorType({batch, m, n}, elem);
+
+  std::string mlir = "module {\n  func.func @main(%arg0: " + x_type +
+                     ", %arg1: " + y_type + ") -> " + out_type + " {\n";
+  int id = 0;
+  auto value = [&]() { return "%" + std::to_string(id++); };
+
+  std::string x = "%arg0";
+  std::string x_cur_type = x_type;
+  if (transpose_x) {
+    std::string perm;
+    for (size_t i = 0; i + 2 < x_dims.size(); ++i) {
+      perm += std::to_string(i) + ", ";
+    }
+    perm += std::to_string(x_dims.size() - 1) + ", " +
+            std::to_string(x_dims.size() - 2);
+    std::vector<int64_t> swapped = x_dims;
+    std::swap(swapped[swapped.size() - 1], swapped[swapped.size() - 2]);
+    const std::string name = value();
+    mlir += "    " + name + " = stablehlo.transpose " + x + ", dims = [" +
+            perm + "] : (" + x_type + ") -> " + TensorType(swapped, elem) + "\n";
+    x = name;
+    x_cur_type = TensorType(swapped, elem);
+  }
+  std::string y = "%arg1";
+  std::string y_cur_type = y_type;
+  if (transpose_y) {
+    std::string perm;
+    for (size_t i = 0; i + 2 < y_dims.size(); ++i) {
+      perm += std::to_string(i) + ", ";
+    }
+    perm += std::to_string(y_dims.size() - 1) + ", " +
+            std::to_string(y_dims.size() - 2);
+    std::vector<int64_t> swapped = y_dims;
+    std::swap(swapped[swapped.size() - 1], swapped[swapped.size() - 2]);
+    const std::string name = value();
+    mlir += "    " + name + " = stablehlo.transpose " + y + ", dims = [" +
+            perm + "] : (" + y_type + ") -> " + TensorType(swapped, elem) + "\n";
+    y = name;
+    y_cur_type = TensorType(swapped, elem);
+  }
+
+  const std::string lhs = value();
+  mlir += "    " + lhs + " = stablehlo.reshape " + x + " : (" + x_cur_type +
+          ") -> " + lhs_type + "\n";
+
+  const std::string dot = value();
+  if (y_batched) {
+    const std::string rhs = value();
+    mlir += "    " + rhs + " = stablehlo.reshape " + y + " : (" + y_cur_type +
+            ") -> " + rhs_type + "\n";
+    mlir += "    " + dot + " = stablehlo.dot_general " + lhs + ", " + rhs +
+            ", batching_dims = [0] x [0], contracting_dims = [2] x [1], "
+            "precision = [" + precision + ", " + precision + "] : (" +
+            lhs_type + ", " + rhs_type + ") -> " + batched_type + "\n";
+  } else {
+    mlir += "    " + dot + " = stablehlo.dot_general " + lhs + ", " + y +
+            ", contracting_dims = [2] x [0], precision = [" + precision +
+            ", " + precision + "] : (" + lhs_type + ", " + plain_rhs_type +
+            ") -> " + batched_type + "\n";
+  }
+
+  const std::string out = value();
+  mlir += "    " + out + " = stablehlo.reshape " + dot + " : (" + batched_type +
+          ") -> " + out_type + "\n";
+  mlir += "    return " + out + " : " + out_type + "\n  }\n}\n";
+  return mlir;
+}
+
 // Generic reduce over one axis, emitted in StableHLO generic form.
 inline std::string EmitReduce(std::string* out,
                               const std::string& value,
@@ -407,6 +498,200 @@ inline std::string BuildGelu(const std::vector<int64_t>& dims,
   const std::string half_x = binary("multiply", "%arg0", constant("0.5"));
   const std::string result = binary("multiply", half_x, cdf);
   mlir += "    return " + result + " : " + type + "\n  }\n}\n";
+  return mlir;
+}
+
+// layer_norm over dims[axis:]: reshape to 2-D (M, N), normalise each row.
+// `has_scale` / `has_bias` decide whether %arg1 / %arg2 are present.
+inline std::string BuildLayerNorm(const std::vector<int64_t>& dims,
+                                  int axis,
+                                  double epsilon,
+                                  bool has_scale,
+                                  bool has_bias,
+                                  const char* elem) {
+  int64_t rows = 1;
+  int64_t cols = 1;
+  for (int i = 0; i < static_cast<int>(dims.size()); ++i) {
+    if (i < axis) {
+      rows *= dims[i];
+    } else {
+      cols *= dims[i];
+    }
+  }
+  const std::string full_type = TensorType(dims, elem);
+  const std::string flat_type = TensorType({rows, cols}, elem);
+  const std::string row_type = TensorType({rows}, elem);
+  const std::string col_type = TensorType({cols}, elem);
+
+  std::string args = "%arg0: " + full_type;
+  if (has_scale) {
+    args += ", %arg1: " + col_type;
+  }
+  if (has_bias) {
+    args += std::string(", ") + (has_scale ? "%arg2" : "%arg1") + ": " +
+            col_type;
+  }
+
+  std::string mlir = "module {\n  func.func @main(" + args + ") -> " + full_type +
+                     " {\n";
+  int id = 0;
+  auto emit = [&](const char* op, const std::string& a, const std::string& b,
+                  const std::string& type) {
+    const std::string name = "%" + std::to_string(id++);
+    mlir += "    " + name + " = stablehlo." + op + " " + a + ", " + b + " : " +
+            type + "\n";
+    return name;
+  };
+  auto splat = [&](const std::string& literal, const std::string& type) {
+    const std::string name = "%" + std::to_string(id++);
+    mlir += "    " + name + " = stablehlo.constant dense<" + literal + "> : " +
+            type + "\n";
+    return name;
+  };
+  auto unary = [&](const char* op, const std::string& a,
+                   const std::string& type) {
+    const std::string name = "%" + std::to_string(id++);
+    mlir += "    " + name + " = stablehlo." + op + " " + a + " : " + type + "\n";
+    return name;
+  };
+
+  const std::string flat = "%" + std::to_string(id++);
+  mlir += "    " + flat + " = stablehlo.reshape %arg0 : (" + full_type +
+          ") -> " + flat_type + "\n";
+
+  const std::string row_type_scalar = std::string("tensor<") + elem + ">";
+  const std::string zero_init = "%" + std::to_string(id++);
+  mlir += "    " + zero_init + " = stablehlo.constant dense<0.0> : " +
+          row_type_scalar + "\n";
+
+  const std::string sum = "%" + std::to_string(id++);
+  mlir += "    " + sum + " = \"stablehlo.reduce\"(" + flat + ", " + zero_init +
+          ") ({\n";
+  mlir += "    ^bb0(%ra: " + row_type_scalar + ", %rb: " + row_type_scalar +
+          "):\n";
+  mlir += "      %rr = stablehlo.add %ra, %rb : " + row_type_scalar + "\n";
+  mlir += "      \"stablehlo.return\"(%rr) : (" + row_type_scalar + ") -> ()\n";
+  mlir += "    }) {dimensions = array<i64: 1>} : (" + flat_type + ", " +
+          row_type_scalar + ") -> " + row_type + "\n";
+
+  const std::string count = splat(std::to_string(cols) + ".0", row_type);
+  const std::string mean = emit("divide", sum, count, row_type);
+  const std::string mean_b = "%" + std::to_string(id++);
+  mlir += "    " + mean_b + " = stablehlo.broadcast_in_dim " + mean +
+          ", dims = [0] : (" + row_type + ") -> " + flat_type + "\n";
+  const std::string centered = emit("subtract", flat, mean_b, flat_type);
+
+  const std::string squared = emit("multiply", centered, centered, flat_type);
+  const std::string var_sum = "%" + std::to_string(id++);
+  mlir += "    " + var_sum + " = \"stablehlo.reduce\"(" + squared + ", " +
+          zero_init + ") ({\n";
+  mlir += "    ^bb0(%va: " + row_type_scalar + ", %vb: " + row_type_scalar +
+          "):\n";
+  mlir += "      %vr = stablehlo.add %va, %vb : " + row_type_scalar + "\n";
+  mlir += "      \"stablehlo.return\"(%vr) : (" + row_type_scalar + ") -> ()\n";
+  mlir += "    }) {dimensions = array<i64: 1>} : (" + flat_type + ", " +
+          row_type_scalar + ") -> " + row_type + "\n";
+
+  const std::string var = emit("divide", var_sum, count, row_type);
+  std::ostringstream eps_text; eps_text.precision(9); eps_text << epsilon;
+  std::string eps_literal = eps_text.str();
+  if (eps_literal.find_first_of(".eE") == std::string::npos) eps_literal += ".0";
+  const std::string eps_row = splat(eps_literal, row_type);
+  const std::string var_eps = emit("add", var, eps_row, row_type);
+  const std::string rstd = unary("rsqrt", var_eps, row_type);
+  const std::string rstd_b = "%" + std::to_string(id++);
+  mlir += "    " + rstd_b + " = stablehlo.broadcast_in_dim " + rstd +
+          ", dims = [0] : (" + row_type + ") -> " + flat_type + "\n";
+  std::string result = emit("multiply", centered, rstd_b, flat_type);
+
+  if (has_scale) {
+    const std::string scale_b = "%" + std::to_string(id++);
+    mlir += "    " + scale_b + " = stablehlo.broadcast_in_dim %arg1" +
+            ", dims = [1] : (" + col_type + ") -> " + flat_type + "\n";
+    result = emit("multiply", result, scale_b, flat_type);
+  }
+  if (has_bias) {
+    const std::string bias_arg = has_scale ? "%arg2" : "%arg1";
+    const std::string bias_b = "%" + std::to_string(id++);
+    mlir += "    " + bias_b + " = stablehlo.broadcast_in_dim " + bias_arg +
+            ", dims = [1] : (" + col_type + ") -> " + flat_type + "\n";
+    result = emit("add", result, bias_b, flat_type);
+  }
+
+  const std::string reshaped = "%" + std::to_string(id++);
+  mlir += "    " + reshaped + " = stablehlo.reshape " + result + " : (" +
+          flat_type + ") -> " + full_type + "\n";
+  mlir += "    return " + reshaped + " : " + full_type + "\n  }\n}\n";
+  return mlir;
+}
+
+// Materialises a strided view (Paddle returns transpose as a view sharing the
+// base buffer) into a compact tensor. Indices are built from iota ops, so no
+// host constants are needed and any rank works.
+inline std::string BuildStridedGather(const std::vector<int64_t>& base_dims,
+                                      const std::vector<int64_t>& view_dims,
+                                      const std::vector<int64_t>& strides,
+                                      const char* elem) {
+  int64_t total = 1;
+  for (int64_t d : base_dims) {
+    total *= d;
+  }
+  const std::string base_type = TensorType(base_dims, elem);
+  const std::string flat_type = TensorType({total}, elem);
+  const std::string view_type = TensorType(view_dims, elem);
+  const std::string index_type = TensorType(view_dims, "i32");
+  const int rank = static_cast<int>(view_dims.size());
+
+  std::string mlir =
+      "module {\n  func.func @main(%arg0: " + base_type + ") -> " + view_type +
+      " {\n";
+  int id = 0;
+  const std::string flat = "%" + std::to_string(id++);
+  mlir += "    " + flat + " = stablehlo.reshape %arg0 : (" + base_type +
+          ") -> " + flat_type + "\n";
+
+  std::string index_sum;
+  for (int d = 0; d < rank; ++d) {
+    const std::string iota = "%" + std::to_string(id++);
+    mlir += "    " + iota + " = stablehlo.iota dim = " + std::to_string(d) +
+            " : " + index_type + "\n";
+    if (strides[d] == 1) {
+      index_sum = index_sum.empty() ? iota
+                                    : [&] {
+                                        const std::string sum =
+                                            "%" + std::to_string(id++);
+                                        mlir += "    " + sum + " = stablehlo.add " +
+                                                index_sum + ", " + iota + " : " +
+                                                index_type + "\n";
+                                        return std::string(sum);
+                                      }();
+      continue;
+    }
+    const std::string coeff = "%" + std::to_string(id++);
+    mlir += "    " + coeff + " = stablehlo.constant dense<" +
+            std::to_string(strides[d]) + "> : " + index_type + "\n";
+    const std::string scaled = "%" + std::to_string(id++);
+    mlir += "    " + scaled + " = stablehlo.multiply " + iota + ", " + coeff +
+            " : " + index_type + "\n";
+    if (index_sum.empty()) {
+      index_sum = scaled;
+    } else {
+      const std::string sum = "%" + std::to_string(id++);
+      mlir += "    " + sum + " = stablehlo.add " + index_sum + ", " + scaled +
+              " : " + index_type + "\n";
+      index_sum = sum;
+    }
+  }
+
+  const std::string gathered = "%" + std::to_string(id++);
+  mlir += "    " + gathered + " = \"stablehlo.gather\"(" + flat + ", " +
+          index_sum +
+          ") {dimension_numbers = #stablehlo.gather<offset_dims = [], "
+          "collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = " +
+          std::to_string(rank) +
+          ">, slice_sizes = array<i64: 1>, indices_are_sorted = false} : (" +
+          flat_type + ", " + index_type + ") -> " + view_type + "\n";
+  mlir += "    return " + gathered + " : " + view_type + "\n  }\n}\n";
   return mlir;
 }
 

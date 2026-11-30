@@ -138,6 +138,16 @@ void ReadHost(const void* ptr, void* dst, size_t size) {
   memcpy(dst, ptr, size);
 }
 
+bool DeviceShape(void* ptr, std::vector<int64_t>* dims) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  auto it = g_states.find(ptr);
+  if (it == g_states.end() || !it->second.device_valid) {
+    return false;
+  }
+  *dims = it->second.dims;
+  return true;
+}
+
 PJRT_Buffer* ToDevice(void* ptr,
                       const std::vector<int64_t>& dims,
                       PJRT_Buffer_Type type) {

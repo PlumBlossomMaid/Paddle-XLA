@@ -26,14 +26,28 @@ void MatmulKernel(const phi::Context& dev_ctx,
                   phi::DenseTensor* out) {
   const std::vector<int64_t> x_dims = ShapeOf(x);
   const std::vector<int64_t> y_dims = ShapeOf(y);
-  Require(x_dims.size() == 2 && y_dims.size() == 2,
-          "matmul: only 2-D operands are supported so far");
+  Require(x_dims.size() >= 2 && y_dims.size() >= 2,
+          "matmul: operands must be at least 2-D");
 
-  const int64_t m = transpose_x ? x_dims[1] : x_dims[0];
-  const int64_t k = transpose_x ? x_dims[0] : x_dims[1];
-  const int64_t y_k = transpose_y ? y_dims[1] : y_dims[0];
-  const int64_t n = transpose_y ? y_dims[0] : y_dims[1];
+  const int64_t m = transpose_x ? x_dims[x_dims.size() - 1] : x_dims[x_dims.size() - 2];
+  const int64_t k = transpose_x ? x_dims[x_dims.size() - 2] : x_dims[x_dims.size() - 1];
+  const int64_t y_k = transpose_y ? y_dims[y_dims.size() - 1] : y_dims[y_dims.size() - 2];
+  const int64_t n = transpose_y ? y_dims[y_dims.size() - 2] : y_dims[y_dims.size() - 1];
   Require(k == y_k, "matmul: contracting dimensions do not match");
+
+  const bool y_batched = y_dims.size() > 2;
+  int64_t batch = 1;
+  for (size_t i = 0; i + 2 < x_dims.size(); ++i) {
+    batch *= x_dims[i];
+  }
+  if (y_batched) {
+    Require(y_dims.size() == x_dims.size(),
+            "matmul: batched operands must have the same rank");
+    for (size_t i = 0; i + 2 < y_dims.size(); ++i) {
+      Require(y_dims[i] == x_dims[i],
+              "matmul: batch dimensions must match");
+    }
+  }
 
   void* allocation = dev_ctx.template Alloc<T>(out);
   if (out->numel() == 0) {
@@ -45,12 +59,13 @@ void MatmulKernel(const phi::Context& dev_ctx,
   // correction passes XLA keeps. Configurable at runtime.
   const char* precision =
       pxla::MatmulPrecisionName(pxla::GetMatmulPrecision());
-  const std::string mlir =
-      pxla::BuildMatmul2D(m, k, n, transpose_x, transpose_y,
-                          pxla::ElemName(kType), precision);
+  const std::vector<int64_t> out_dims = ShapeOf(*out);
+  const std::string mlir = pxla::BuildMatmulBatched(
+      batch, m, k, n, x_dims, y_dims, transpose_x, transpose_y, y_batched,
+      out_dims, pxla::ElemName(kType), precision);
 
   PJRT_Buffer* result = pxla::PjrtRuntime::Get().Run(
-      mlir, {DeviceOf<T>(x), DeviceOf<T>(y)}, {m, n}, kType);
+      mlir, {DeviceOf<T>(x), DeviceOf<T>(y)}, out_dims, kType);
   AdoptOutput<T>(allocation, result, *out);
 }
 

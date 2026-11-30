@@ -641,3 +641,44 @@ Paddle 3.x 把 conv 合并成统一 kernel（`strings libpaddle.so | grep '^conv
   只要 `dims` 列出保留下来的轴即可。
 
 顺带验证了 reduce 的初始化常量必须用标量张量（`tensor<f32>`，不是 `f32`）。
+
+## 2026-11-30　layer_norm / 批量 matmul / 视图 materialize
+
+这一轮把"Transformer block 需要的东西"补齐了，`test_ops.py` 新增一条
+`conv1d -> layer_norm -> gelu -> matmul -> softmax` 的端到端链，全 PASS。
+
+### 1. layer_norm
+
+`reshape(M, N)` 后 reduce 求均值/方差，`rsqrt(var + eps)`，再乘 scale 加 bias，
+最后 reshape 回去。新增 `hlo.h::BuildLayerNorm`。
+
+**注意**：Paddle 的 kernel 签名要求同时产出 `mean` / `variance` 两个张量。
+当前实现只 `Alloc` 不填值——前向不会读它们，但**反向会**。这是"前向可用、反向未实现"
+的明确边界，不是隐藏 bug。
+
+### 2. matmul 支持批量维
+
+- `y` 是 2-D：把 `x` 的 leading dims 摊平成 `(B*M, K)`，一次二维 dot，再 reshape 回去；
+- `x` / `y` 前导维相同：`dot_general` 带 `batching_dims = [0] x [0]`。
+
+覆盖了 attention 的 `(B,H,T,D) @ (B,H,D,E)` 和 `(B,T,D) @ (D,E)` 两种最常见形态。
+
+### 3. 最大的坑：Paddle 的 transpose 是**视图**
+
+`t.transpose([0,2,1])` 不改数据指针，只改 strides（实测 `data_ptr` 相同、strides 变了）。
+于是下游 kernel 拿到的是"非连续张量"——我们按紧凑布局读就会读到原始顺序，结果全错。
+
+修法：`DeviceOf()` 先判连续，不连续时用 `stablehlo.gather` 按 strides 重新索引。
+索引张量用 `iota` 生成（`iota(d) * stride_d` 求和），不依赖 host 常量，任意 rank 通用。
+配套在 `device_buffer` 加了 `DeviceShape(ptr, &dims)`，用来拿到基础 buffer 的真实形状
+（因为视图和基础张量共用同一个指针，缓存里存的是基础形状）。
+
+### 4. 其它两个 API 细节
+
+- `paddle::optional<DenseTensor>` 没有 `has_value()`，用 `get_ptr() != nullptr`；
+- 浮点 `dense<>` 里的整数要写成 `4.0`，写 `4` 会报 "add a trailing dot"。
+
+### 5. 新增 contiguous kernel
+
+`matmul` 之类要求紧凑输入的算子会触发 `contiguous`。实现是 `input + 0`
+（零作为运行期输入，编译器无法折叠成别名），避免两个张量共享同一个 PJRT buffer。
