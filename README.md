@@ -106,6 +106,7 @@ Paddle-XLA/
 │   ├── feasibility-report.md   # 可行性调研报告
 │   ├── architecture.md         # 架构设计与组件
 │   ├── tpu-programming-model.md# 写给 CUDA 工程师的 TPU/XLA 计算模型
+│   ├── case-study-audio-svc.md # 音频项目（SVC/SVS）在 TPU 上的负载调研
 │   └── devlog.md               # 逐会话的开发记录（环境/踩坑/决策）
 ├── poc/
 │   ├── pjrt-native/            # 原生 C++ PJRT -> TPU 最小示例

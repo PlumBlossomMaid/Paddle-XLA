@@ -575,3 +575,19 @@ execute 的输入输出映射，而不是自己猜 vector/标量层级。
 测试：3-D `[2,0,1]` 与 i32 2-D 各一条，全 PASS。
 
 当前算子清单（Route A）：`add` `subtract` `multiply` `divide` `scale` `relu` `transpose` `matmul`。
+
+## 2026-11-30　案例调研：音频 SVC/SVS 负载在 TPU 上的可行性
+
+新增 `docs/case-study-audio-svc.md`，以 Paddle 的零样本流式变声项目（Conan）为样本，
+做负载画像而不是改那个仓库。核心结论：
+
+1. **FFT 不再是阻塞项**。实测 JAX/libtpu：`jnp.fft.rfft` 在 TpuDevice 上编译执行成功，
+   64×1024 仅 0.054 ms、8×16384 仅 0.076 ms。所以 `paddle.signal.stft` 有实现路径
+   （framing + `stablehlo.fft` RFFT，`complex64` ↔ `PJRT_Buffer_Type_C64`）。
+2. 三段式里 **内容提取器蒸馏最适合先上 TPU**（算子面最小、chunk 静态、模型小），
+   声码器次之（conv2d + GAN 判别器 + STFT），主模型最后（CVQ 的 topk/gather、cumsum）。
+3. **实时流式推理不应放 TPU**：逐算子 dispatch 171 µs/op × 每 chunk 数百算子，
+   与 A100 上 37 ms 端到端的目标不在一个量级。
+4. 缺口约 15 个 P0/P1 算子（conv1d/conv2d 占一半工作量），其余都是 reduce / 元数据 / elementwise。
+
+这条调研也给 Route A 的定位补了一句实话：**先覆盖算子，再谈性能；验收靠 CPU/TPU 逐层对齐。**
