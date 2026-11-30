@@ -68,6 +68,53 @@ def main():
     i32 = np.array([1, 2, 3], dtype="int32")
     ok &= check("add i32", paddle.add(paddle.to_tensor(i32), paddle.to_tensor(i32)).numpy(), i32 + i32)
 
+    # --- subtract / multiply / divide --------------------------------------
+    row = np.array([1.0, 2.0, 3.0], dtype="float32")
+    ok &= check(
+        "subtract f32 broadcast",
+        paddle.subtract(paddle.to_tensor(m), paddle.to_tensor(row)).numpy(),
+        m - row,
+    )
+    ok &= check(
+        "multiply f32 broadcast",
+        paddle.multiply(paddle.to_tensor(m), paddle.to_tensor(row)).numpy(),
+        m * row,
+    )
+    ok &= check(
+        "divide f32 broadcast",
+        paddle.divide(paddle.to_tensor(m + 1.0), paddle.to_tensor(row)).numpy(),
+        (m + 1.0) / row,
+    )
+    ok &= check(
+        "subtract i32",
+        paddle.subtract(paddle.to_tensor(i32), paddle.to_tensor(np.array([1, 1, 1], dtype="int32"))).numpy(),
+        i32 - 1,
+    )
+    # device-resident chain across the new kernels
+    ok &= check(
+        "chain (a - b) * c / d",
+        paddle.divide(
+            paddle.multiply(
+                paddle.subtract(paddle.to_tensor(m), paddle.to_tensor(n)),
+                paddle.to_tensor(np.float32(2.0)),
+            ),
+            paddle.to_tensor(np.float32(4.0)),
+        ).numpy(),
+        (m - n) * 2.0 / 4.0,
+    )
+
+    # --- scale -------------------------------------------------------------
+    ok &= check(
+        "scale (bias after)",
+        paddle.scale(paddle.to_tensor(m), 2.0, bias=1.0, bias_after_scale=True).numpy(),
+        m * 2.0 + 1.0,
+    )
+    ok &= check(
+        "scale (bias before)",
+        paddle.scale(paddle.to_tensor(m), 2.0, bias=1.0, bias_after_scale=False).numpy(),
+        (m + 1.0) * 2.0,
+    )
+
     # --- matmul ------------------------------------------------------------
     lhs = np.arange(6, dtype="float32").reshape(2, 3)
     rhs = np.arange(6, dtype="float32").reshape(3, 2)

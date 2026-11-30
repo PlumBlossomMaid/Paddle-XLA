@@ -19,9 +19,12 @@ g++ -std=c++17 -O2 -shared -fPIC \
   "$HERE/device_buffer.cc" \
   "$HERE/runtime_tpu.cc" \
   "$HERE/kernels/add_kernel.cc" \
-  "$HERE/kernels/matmul_kernel.cc" \
+  "$HERE/kernels/subtract_kernel.cc" \
   "$HERE/kernels/multiply_kernel.cc" \
+  "$HERE/kernels/divide_kernel.cc" \
+  "$HERE/kernels/matmul_kernel.cc" \
   "$HERE/kernels/relu_kernel.cc" \
+  "$HERE/kernels/scale_kernel.cc" \
   "$HERE/kernels/memcpy_kernel.cc" \
   "$HERE/engine/tpu_passes.cc" \
   "$HERE/engine/engine_op.cc" \

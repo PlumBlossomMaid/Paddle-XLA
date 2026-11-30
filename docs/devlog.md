@@ -544,3 +544,26 @@ execute 的输入输出映射，而不是自己猜 vector/标量层级。
   之前**没被提交**。已移到 `poc/xla-plugin/compat/glog/logging.h`，干净克隆可正常构建。
 - 干净克隆验证：`git clone` → `poc/xla-plugin/build.sh` → `paddle.add` 结果 `[4. 6.]` ✅。
 - 已知小问题：进程退出时偶发 core dump（PJRT 析构阶段），不影响计算结果，暂不处理。
+
+## 2026-11-30　算子扩充：subtract / divide / scale
+
+新容器重建环境（pip paddle 3.3.1 → `build.sh` → `test_ops` / `test_mlp`）耗时约 3 分钟，
+说明 `setup_colab.sh` 的路径是可靠的；基线全 PASS。
+
+本轮新增 3 个 kernel，均为逐算子路线（Route A）的直接复制，验证"加一个算子"的成本边界：
+
+- `subtract`：f32/f64/i32/i64，复用 `BuildBinary` / `BuildBroadcastBinary`（广播走 `broadcast_in_dim`）；
+- `divide`：f32/f64，同上（StableHLO `divide` 对整型是截断语义，暂只开放浮点）；
+- `scale`：f32/f64，支持 `bias_after_scale` 两种语义，新增 `hlo.h::BuildAffine`，
+  常量用 splat 形式（`dense<literal> : tensor<...>`），不需要额外 broadcast。
+
+两个值得记的结论：
+
+1. **带属性的 phi kernel 能走同一套注册宏**。`scale` 的参数是 `phi::Scalar` / `bool`，
+   CAPI 层有 `PD_Attr<phi::capi::Scalar>` 特化，编译与派发都正常。
+2. **`transpose` 暂时卡在属性类型上**：其 phi 签名是 `const std::vector<int>&`，
+   而 CAPI 只特化了 `std::vector<int64_t>`。要么补一个 `PD_Attr<std::vector<int>>` 特化，
+   要么改用 int64 属性重载。这是下一个最容易补的算子。
+
+测试：`test_ops.py` 增加 7 条断言（广播、i32、跨算子链、scale 两种 bias 顺序），全 PASS；
+`test_mlp.py` 回归 PASS（max abs err 2.75e-06，5 op 1.74 ms/iter）。

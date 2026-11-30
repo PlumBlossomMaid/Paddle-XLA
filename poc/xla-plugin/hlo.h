@@ -15,6 +15,7 @@
 #pragma once
 
 #include <cstdint>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -191,6 +192,57 @@ inline std::string BuildBroadcastBinary(const char* op,
           ", " + rhs + " : " + out_type + "\n";
   mlir += "    return %" + std::to_string(value_id) + " : " + out_type +
           "\n  }\n}\n";
+  return mlir;
+}
+
+// y = x * scale + bias, or (x + bias) * scale when bias_after_scale is false.
+// Both constants are splats of the tensor type, so no broadcast is needed.
+inline std::string BuildAffine(const std::vector<int64_t>& dims,
+                               const char* elem,
+                               double scale,
+                               double bias,
+                               bool bias_after_scale) {
+  auto literal = [](double value) {
+    std::ostringstream os;
+    os.precision(9);
+    os << value;
+    std::string text = os.str();
+    if (text.find_first_of(".eE") == std::string::npos) {
+      text += ".0";
+    }
+    return text;
+  };
+
+  const std::string type = TensorType(dims, elem);
+  std::string mlir =
+      "module {\n  func.func @main(%arg0: " + type + ") -> " + type + " {\n";
+  int value_id = 0;
+  auto constant = [&](double value) -> std::string {
+    const std::string name = "%" + std::to_string(value_id++);
+    mlir += "    " + name + " = stablehlo.constant dense<" + literal(value) +
+            "> : " + type + "\n";
+    return name;
+  };
+  auto mulf = [&](const std::string& lhs, const std::string& rhs) {
+    const std::string name = "%" + std::to_string(value_id++);
+    mlir += "    " + name + " = stablehlo.multiply " + lhs + ", " + rhs + " : " +
+            type + "\n";
+    return name;
+  };
+  auto addf = [&](const std::string& lhs, const std::string& rhs) {
+    const std::string name = "%" + std::to_string(value_id++);
+    mlir += "    " + name + " = stablehlo.add " + lhs + ", " + rhs + " : " +
+            type + "\n";
+    return name;
+  };
+
+  std::string result;
+  if (bias_after_scale) {
+    result = addf(mulf("%arg0", constant(scale)), constant(bias));
+  } else {
+    result = mulf(addf("%arg0", constant(bias)), constant(scale));
+  }
+  mlir += "    return " + result + " : " + type + "\n  }\n}\n";
   return mlir;
 }
 
