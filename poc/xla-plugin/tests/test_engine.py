@@ -48,6 +48,8 @@ CASES = {
         "scale": [8],
         "bias": [8],
     },
+    # One region yielding two values (relu and gelu of the same linear).
+    "multi_out": {"x": [4, 8], "y": [8, 8], "b": [8]},
     # Two linear+relu layers: one region of six ops, five graph inputs.
     "mlp2": {
         "x": [8, 16],
@@ -60,6 +62,7 @@ CASES = {
 
 CASES["gelu"]["kind"] = "gelu"
 CASES["layer_norm"]["kind"] = "layer_norm"
+CASES["multi_out"]["kind"] = "multi_out"
 CASES["softmax"]["kind"] = "softmax"
 CASES["mlp2"]["kind"] = "mlp2"
 
@@ -82,7 +85,12 @@ def build_program(case):
             y = paddle.static.data("y", shapes["y"], "float32")
             b = paddle.static.data("b", shapes["b"], "float32")
             z = paddle.add(paddle.matmul(x, y), b)
-            if shapes.get("kind") == "gelu":
+            if shapes.get("kind") == "multi_out":
+                out = [
+                    paddle.nn.functional.relu(z),
+                    paddle.nn.functional.gelu(z),
+                ]
+            elif shapes.get("kind") == "gelu":
                 out = paddle.nn.functional.gelu(z)
             elif shapes.get("kind") == "softmax":
                 out = paddle.nn.functional.softmax(z, axis=-1)
@@ -96,6 +104,8 @@ def build_program(case):
                 )
             else:
                 out = relu(z)
+    if not isinstance(out, list):
+        out = [out]
     return main_program, startup_program, out
 
 
@@ -111,19 +121,24 @@ def expected_output(case, feed):
     kind = CASES[case].get("kind")
     if kind == "mlp2":
         hidden = np.maximum(feed["x"] @ feed["w1"] + feed["b1"], 0)
-        return np.maximum(hidden @ feed["w2"] + feed["b2"], 0)
+        return [np.maximum(hidden @ feed["w2"] + feed["b2"], 0)]
     z = feed["x"] @ feed["y"] + feed["b"]
     if kind == "gelu":
-        return 0.5 * z * (1.0 + _erf(z / np.sqrt(2.0)))
+        return [0.5 * z * (1.0 + _erf(z / np.sqrt(2.0)))]
     if kind == "softmax":
         shifted = np.exp(z - z.max(axis=-1, keepdims=True))
-        return shifted / shifted.sum(axis=-1, keepdims=True)
+        return [shifted / shifted.sum(axis=-1, keepdims=True)]
     if kind == "layer_norm":
         mean = z.mean(axis=-1, keepdims=True)
         var = z.var(axis=-1, keepdims=True)
         norm = (z - mean) / np.sqrt(var + 1e-5)
-        return norm * feed["scale"] + feed["bias"]
-    return np.maximum(z, 0)
+        return [norm * feed["scale"] + feed["bias"]]
+    if kind == "multi_out":
+        return [
+            np.maximum(z, 0),
+            0.5 * z * (1.0 + _erf(z / np.sqrt(2.0))),
+        ]
+    return [np.maximum(z, 0)]
 
 
 def run_once(case, enabled, feed, warmup=3, iterations=20):
@@ -135,16 +150,15 @@ def run_once(case, enabled, feed, warmup=3, iterations=20):
     exe = paddle.static.Executor(place)
     exe.run(startup_program)
 
-    result = None
     # First calls pay for PJRT compilation and buffer uploads; measure steady
     # state so the ratio reflects dispatch, not compile.
     for _ in range(warmup):
-        result = exe.run(main_program, feed=feed, fetch_list=[out])[0]
+        result = exe.run(main_program, feed=feed, fetch_list=out)
     start = time.perf_counter()
     for _ in range(iterations):
-        result = exe.run(main_program, feed=feed, fetch_list=[out])[0]
+        result = exe.run(main_program, feed=feed, fetch_list=out)
     elapsed = time.perf_counter() - start
-    return np.asarray(result), elapsed / iterations
+    return [np.asarray(item) for item in result], elapsed / iterations
 
 
 def main():
@@ -163,8 +177,16 @@ def main():
         per_op, per_op_time = run_once(case, False, feed)
         fused, fused_time = run_once(case, True, feed)
 
-        per_op_err = float(np.max(np.abs(per_op - expected)))
-        fused_err = float(np.max(np.abs(fused - expected)))
+        if len(expected) != len(fused) or len(expected) != len(per_op):
+            print(f"FAIL {case}: output count mismatch")
+            failures += 1
+            continue
+        per_op_err = max(
+            float(np.max(np.abs(a - b))) for a, b in zip(per_op, expected)
+        )
+        fused_err = max(
+            float(np.max(np.abs(a - b))) for a, b in zip(fused, expected)
+        )
         print(f"{case}  {shapes}")
         print(f"     per-op  max abs error = {per_op_err:.3e}")
         print(f"     fused   max abs error = {fused_err:.3e}")
@@ -180,7 +202,10 @@ def main():
         if fused_err > 1e-4:
             print(f"FAIL {case}: fused path max abs error {fused_err:.3e}")
             failures += 1
-        if not np.allclose(fused, per_op, atol=1e-5, rtol=1e-5):
+        if any(
+            not np.allclose(a, b, atol=1e-5, rtol=1e-5)
+            for a, b in zip(fused, per_op)
+        ):
             print(f"FAIL {case}: fused result differs from per-op result")
             failures += 1
 

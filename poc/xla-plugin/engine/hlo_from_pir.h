@@ -892,12 +892,15 @@ inline bool BuildHloForGroup(pir::Block* block,
     out_types += pxla::TensorType(out_dims[i], out_elems[i].c_str());
     out_names += yielded_ssa[i];
   }
+  // A tuple result type is parenthesised in the signature, but `return` lists
+  // the types without parentheses.
+  const std::string return_types = out_types;
   if (outputs.size() > 1) {
     out_types = "(" + out_types + ")";
   }
 
   *mlir = "module {\n  func.func @main(" + args + ") -> " + out_types +
-          " {\n" + e.body + "    return " + out_names + " : " + out_types +
+          " {\n" + e.body + "    return " + out_names + " : " + return_types +
           "\n  }\n}\n";
   return true;
 }

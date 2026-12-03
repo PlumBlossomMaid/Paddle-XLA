@@ -711,8 +711,8 @@ jax/tensorflow 会和我们的 custom device 抢 PJRT client**，测试脚本必
 
 `matmul + add + relu` 会被收成一个 `custom_engine.tpu_engine` op，整块翻译成一张
 StableHLO，PJRT 编译一次、执行一次。`tests/test_engine.py` 同时跑逐算子与融合两条路径，
-覆盖七种形态：2-D matmul、批量×批量、批量×2-D、两层 MLP（六算子一个 region、五个
-输入）、gelu、softmax、layer_norm（三输出）。结果全部与逐算子一致（≤3.8e-06），
+覆盖八种形态：2-D matmul、批量×批量、批量×2-D、两层 MLP（六算子一个 region、五个
+输入）、gelu、softmax、layer_norm（三输出）、双输出 region。结果全部与逐算子一致（≤3.8e-06），
 稳态 1.33–1.57 ms → 0.81–1.03 ms，1.2–2.44x——算子越碎、断点越多，融合收益越大
 （MLP 2.44x、gelu 1.84x）。
 
@@ -747,6 +747,12 @@ matmul（任意 rank≥2：同 rank 走 batching_dims，x 带 batch 而 y 为 2-
 5. **engine output 在 execute 时还是没有 shape 的**。instruction 不跑 infermeta，
    `tensor->dims()` 为空、`data()` 为 0，直接 Alloc + SetDevice 会得到空张量。
    在 build 时从 `AllocatedDenseTensorType` 记下静态 shape，execute 里先 `Resize` 再 `Alloc`。
+
+### 多输出 region：return 的类型列表不带括号
+
+一个 region 同时产出 `relu(z)` 与 `gelu(z)` 时，engine op 有两个输出，`RunMulti` 一次拿回
+两个 buffer。实测与逐算子一致（3.3e-07），1.74x。踩到一个语法坑：`func.func` 的返回类型
+写成 `-> (T, T)`，但 `return` 后面的类型列表**不能**带括号（`return %a, %b : T, T`）。
 
 ### layer_norm：三输出也要全部命名
 
