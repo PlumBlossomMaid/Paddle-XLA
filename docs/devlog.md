@@ -710,9 +710,10 @@ jax/tensorflow 会和我们的 custom device 抢 PJRT client**，测试脚本必
     FLAGS_enable_custom_engine="tpu_op_marker_pass,tpu_sub_graph_extract_pass,tpu_replace_with_engine_op_pass"
 
 `matmul + add + relu` 会被收成一个 `custom_engine.tpu_engine` op，整块翻译成一张
-StableHLO，PJRT 编译一次、执行一次。`tests/test_engine.py` 同时跑逐算子与融合两条路径：
-最大绝对误差同为 1.9e-06，稳态 `1.467 ms → 0.917 ms`（1.60x；这个图里 matmul 占大头，
-融合省下的是 add/relu 两次 dispatch 与边界搬运）。
+StableHLO，PJRT 编译一次、执行一次。`tests/test_engine.py` 同时跑逐算子与融合两条路径，
+覆盖四种形态：2-D matmul、批量×批量、批量×2-D，以及两层 MLP（六算子一个 region、五个
+输入）。结果全部与逐算子一致（≤3.8e-06），稳态 1.33–1.53 ms → 0.85–0.99 ms，
+1.58–2.44x——算子越碎、断点越多，融合收益越大（MLP 那条 2.44x）。
 
 ### 分层：翻译放在 translate 时，运行期只搬 buffer
 
@@ -756,4 +757,5 @@ relu、matmul（任意 rank≥2：同 rank 走 batching_dims，x 带 batch 而 y
 - 融合白名单 = 发射器支持集：add/subtract/multiply/divide/relu/matmul（含批量与摊平）。
   未支持算子会让整个 group 放弃融合，不会产生错误结果。
 - 下一步优先补 softmax/gelu/layer_norm（Transformer block 一次成图），再拿真实模型量
-  "每个模型断几次图"。
+  "每个模型断几次图"。目前 `test_engine.py` 的 MLP 用例已经是 6 算子/1 region，
+  且只用了 5 个图输入——可当作后续断图统计的基线。

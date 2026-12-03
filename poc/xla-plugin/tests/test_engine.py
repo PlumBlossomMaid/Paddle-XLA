@@ -33,6 +33,14 @@ CASES = {
     "matmul_batched": {"x": [2, 3, 4], "y": [2, 4, 5], "b": [5]},
     # Batched x times a 2-D weight (the (B, T, D) @ (D, H) MLP shape).
     "matmul_flat": {"x": [4, 3, 8], "y": [8, 5], "b": [5]},
+    # Two linear+relu layers: one region of six ops, five graph inputs.
+    "mlp2": {
+        "x": [8, 16],
+        "w1": [16, 32],
+        "b1": [32],
+        "w2": [32, 4],
+        "b2": [4],
+    },
 }
 
 
@@ -40,13 +48,36 @@ def build_program(case):
     shapes = CASES[case]
     main_program = paddle.static.Program()
     startup_program = paddle.static.Program()
+    relu = paddle.nn.functional.relu
     with paddle.static.program_guard(main_program, startup_program):
         x = paddle.static.data("x", shapes["x"], "float32")
-        y = paddle.static.data("y", shapes["y"], "float32")
-        b = paddle.static.data("b", shapes["b"], "float32")
-        z = paddle.add(paddle.matmul(x, y), b)
-        out = paddle.nn.functional.relu(z)
+        if "w1" in shapes:
+            w1 = paddle.static.data("w1", shapes["w1"], "float32")
+            b1 = paddle.static.data("b1", shapes["b1"], "float32")
+            w2 = paddle.static.data("w2", shapes["w2"], "float32")
+            b2 = paddle.static.data("b2", shapes["b2"], "float32")
+            hidden = relu(paddle.add(paddle.matmul(x, w1), b1))
+            out = relu(paddle.add(paddle.matmul(hidden, w2), b2))
+        else:
+            y = paddle.static.data("y", shapes["y"], "float32")
+            b = paddle.static.data("b", shapes["b"], "float32")
+            out = relu(paddle.add(paddle.matmul(x, y), b))
     return main_program, startup_program, out
+
+
+def make_feed(case, rng):
+    shapes = CASES[case]
+    return {
+        name: rng.standard_normal(dims).astype("float32")
+        for name, dims in shapes.items()
+    }
+
+
+def expected_output(feed):
+    if "w1" in feed:
+        hidden = np.maximum(feed["x"] @ feed["w1"] + feed["b1"], 0)
+        return np.maximum(hidden @ feed["w2"] + feed["b2"], 0)
+    return np.maximum(feed["x"] @ feed["y"] + feed["b"], 0)
 
 
 def run_once(case, enabled, feed, warmup=3, iterations=20):
@@ -80,19 +111,15 @@ def main():
 
     failures = 0
     for case, shapes in CASES.items():
-        feed = {
-            "x": rng.standard_normal(shapes["x"]).astype("float32"),
-            "y": rng.standard_normal(shapes["y"]).astype("float32"),
-            "b": rng.standard_normal(shapes["b"]).astype("float32"),
-        }
-        expected = np.maximum(feed["x"] @ feed["y"] + feed["b"], 0)
+        feed = make_feed(case, rng)
+        expected = expected_output(feed)
 
         per_op, per_op_time = run_once(case, False, feed)
         fused, fused_time = run_once(case, True, feed)
 
         per_op_err = float(np.max(np.abs(per_op - expected)))
         fused_err = float(np.max(np.abs(fused - expected)))
-        print(f"{case}  x{shapes['x']} @ y{shapes['y']} + b{shapes['b']}")
+        print(f"{case}  {shapes}")
         print(f"     per-op  max abs error = {per_op_err:.3e}")
         print(f"     fused   max abs error = {fused_err:.3e}")
         print(
