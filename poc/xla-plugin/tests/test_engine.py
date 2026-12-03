@@ -50,6 +50,14 @@ CASES = {
     },
     # One region yielding two values (relu and gelu of the same linear).
     "multi_out": {"x": [4, 8], "y": [8, 8], "b": [8]},
+    # pad + relu: no per-op pad kernel exists, so this case is fusion-only.
+    "pad": {
+        "x": [2, 3, 4],
+        "kind": "pad",
+        "fused_only": True,
+        "paddings": [1, 0, 0, 0, 2, 1],
+        "pad_value": 0.5,
+    },
     # Two linear+relu layers: one region of six ops, five graph inputs.
     "mlp2": {
         "x": [8, 16],
@@ -81,6 +89,14 @@ def build_program(case):
             b2 = paddle.static.data("b2", shapes["b2"], "float32")
             hidden = relu(paddle.add(paddle.matmul(x, w1), b1))
             out = relu(paddle.add(paddle.matmul(hidden, w2), b2))
+        elif shapes.get("kind") == "pad":
+            out = paddle.nn.functional.pad(
+                x,
+                pad=[1, 0, 0, 0, 2, 1],
+                mode="constant",
+                value=shapes["pad_value"],
+            )
+            out = relu(out)
         else:
             y = paddle.static.data("y", shapes["y"], "float32")
             b = paddle.static.data("b", shapes["b"], "float32")
@@ -109,16 +125,27 @@ def build_program(case):
     return main_program, startup_program, out
 
 
+NON_TENSOR_KEYS = {"kind", "fused_only", "paddings", "pad_value"}
+
+
 def make_feed(case, rng):
     return {
         name: rng.standard_normal(dims).astype("float32")
         for name, dims in CASES[case].items()
-        if name != "kind"
+        if name not in NON_TENSOR_KEYS
     }
 
 
 def expected_output(case, feed):
     kind = CASES[case].get("kind")
+    if kind == "pad":
+        padded = np.pad(
+            feed["x"],
+            ((1, 0), (0, 0), (2, 1)),
+            mode="constant",
+            constant_values=CASES[case]["pad_value"],
+        )
+        return [np.maximum(padded, 0)]
     if kind == "mlp2":
         hidden = np.maximum(feed["x"] @ feed["w1"] + feed["b1"], 0)
         return [np.maximum(hidden @ feed["w2"] + feed["b2"], 0)]
@@ -174,35 +201,48 @@ def main():
         feed = make_feed(case, rng)
         expected = expected_output(case, feed)
 
-        per_op, per_op_time = run_once(case, False, feed)
+        fused_only = shapes.get("fused_only", False)
+        per_op = per_op_time = None
+        if not fused_only:
+            per_op, per_op_time = run_once(case, False, feed)
         fused, fused_time = run_once(case, True, feed)
 
-        if len(expected) != len(fused) or len(expected) != len(per_op):
+        if len(expected) != len(fused) or (
+            per_op is not None and len(expected) != len(per_op)
+        ):
             print(f"FAIL {case}: output count mismatch")
             failures += 1
             continue
-        per_op_err = max(
-            float(np.max(np.abs(a - b))) for a, b in zip(per_op, expected)
-        )
+        per_op_err = None
+        if per_op is not None:
+            per_op_err = max(
+                float(np.max(np.abs(a - b))) for a, b in zip(per_op, expected)
+            )
         fused_err = max(
             float(np.max(np.abs(a - b))) for a, b in zip(fused, expected)
         )
         print(f"{case}  {shapes}")
-        print(f"     per-op  max abs error = {per_op_err:.3e}")
+        if per_op_err is not None:
+            print(f"     per-op  max abs error = {per_op_err:.3e}")
+        else:
+            print("     per-op  skipped (no per-op kernel for this op)")
         print(f"     fused   max abs error = {fused_err:.3e}")
-        print(
-            "     timing  per-op = {:.3f} ms, fused = {:.3f} ms, "
-            "speedup = {:.2f}x".format(
-                per_op_time * 1e3, fused_time * 1e3, per_op_time / fused_time
+        if per_op_time is not None:
+            print(
+                "     timing  per-op = {:.3f} ms, fused = {:.3f} ms, "
+                "speedup = {:.2f}x".format(
+                    per_op_time * 1e3, fused_time * 1e3, per_op_time / fused_time
+                )
             )
-        )
-        if per_op_err > 1e-4:
+        else:
+            print(f"     timing  fused = {fused_time * 1e3:.3f} ms")
+        if per_op_err is not None and per_op_err > 1e-4:
             print(f"FAIL {case}: per-op path max abs error {per_op_err:.3e}")
             failures += 1
         if fused_err > 1e-4:
             print(f"FAIL {case}: fused path max abs error {fused_err:.3e}")
             failures += 1
-        if any(
+        if per_op is not None and any(
             not np.allclose(a, b, atol=1e-5, rtol=1e-5)
             for a, b in zip(fused, per_op)
         ):

@@ -286,6 +286,28 @@ inline bool AttrFloat(pir::Operation* op, const char* name, double def,
   return false;
 }
 
+inline bool AttrIntArray(pir::Operation* op, const char* name,
+                         std::vector<int64_t>* out) {
+  if (!op->HasAttribute(name)) {
+    return false;
+  }
+  auto array = op->attribute(name).dyn_cast<pir::ArrayAttribute>();
+  if (!array) {
+    return false;
+  }
+  out->clear();
+  for (pir::Attribute item : array.AsVector()) {
+    if (auto i32 = item.dyn_cast<pir::Int32Attribute>()) {
+      out->push_back(i32.data());
+    } else if (auto i64 = item.dyn_cast<pir::Int64Attribute>()) {
+      out->push_back(i64.data());
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
 inline int64_t Product(const std::vector<int64_t>& dims) {
   int64_t total = 1;
   for (int64_t dim : dims) {
@@ -573,6 +595,81 @@ inline bool EmitOp(Emitter* e, pir::Operation* op, std::string* error) {
     e->body += "    " + out_name + " = stablehlo.maximum " +
                BroadcastTo(e, x, dims, out_dims) + ", " + zero + " : " + type +
                "\n";
+    finish(out_name);
+    return true;
+  }
+
+  if (name == "pd_op.pad") {
+    std::string x;
+    std::vector<int64_t> dims;
+    if (!operand(0, &x, &dims)) {
+      *error = name + ": operand is not an emitted value";
+      return false;
+    }
+    std::vector<int64_t> paddings;
+    if (!AttrIntArray(op, "paddings", &paddings)) {
+      *error = name + ": paddings is not an integer array attribute";
+      return false;
+    }
+    double pad_value = 0.0;
+    if (!AttrFloat(op, "pad_value", 0.0, &pad_value)) {
+      *error = name + ": pad_value is not a float";
+      return false;
+    }
+    const size_t rank = dims.size();
+    if (paddings.size() != 2 * rank) {
+      *error = name + ": paddings length does not match rank";
+      return false;
+    }
+    std::string low;
+    std::string high;
+    std::string interior;
+    for (size_t i = 0; i < rank; ++i) {
+      if (i != 0) {
+        low += ", ";
+        high += ", ";
+        interior += ", ";
+      }
+      low += std::to_string(paddings[2 * i]);
+      high += std::to_string(paddings[2 * i + 1]);
+      interior += "0";
+    }
+    const std::string scalar_type = "tensor<" + e->elem() + ">";
+    std::string value;
+    // Some Paddle versions pass the fill value as a 1-element tensor input
+    // instead of the pad_value attribute.
+    if (op->num_operands() > 1) {
+      pir::Value fill = op->operand_source(1);
+      auto it = e->names.find(fill);
+      std::vector<int64_t> fill_dims;
+      std::string fill_elem;
+      if (it != e->names.end() && ValueInfo(fill, &fill_dims, &fill_elem) &&
+          fill_elem == e->elem() && Product(fill_dims) == 1) {
+        value = e->New();
+        e->body += "    " + value + " = stablehlo.reshape " + it->second +
+                   " : (" +
+                   pxla::TensorType(fill_dims, e->elem().c_str()) + ") -> " +
+                   scalar_type + "\n";
+      }
+    }
+    if (value.empty()) {
+      std::ostringstream value_text;
+      value_text.precision(9);
+      value_text << pad_value;
+      std::string literal = value_text.str();
+      if (literal.find_first_of(".eE") == std::string::npos) {
+        literal += ".0";
+      }
+      value = e->New();
+      e->body += "    " + value + " = stablehlo.constant dense<" + literal +
+                 "> : " + scalar_type + "\n";
+    }
+    e->body += "    " + out_name + " = stablehlo.pad " + x + ", " + value +
+               ", low = [" + low + "], high = [" + high +
+               "], interior = [" + interior + "] : (" +
+               pxla::TensorType(dims, e->elem().c_str()) + ", " +
+               scalar_type + ") -> " +
+               pxla::TensorType(out_dims, e->elem().c_str()) + "\n";
     finish(out_name);
     return true;
   }
