@@ -23,6 +23,7 @@
 #pragma once
 
 #include <cstdint>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -271,10 +272,239 @@ inline std::string EmitReduceAxis(Emitter* e,
 }
 
 
+inline bool AttrFloat(pir::Operation* op, const char* name, double def,
+                      double* out) {
+  if (!op->HasAttribute(name)) {
+    *out = def;
+    return true;
+  }
+  auto attr = op->attribute(name);
+  if (auto value = attr.dyn_cast<pir::FloatAttribute>()) {
+    *out = value.data();
+    return true;
+  }
+  return false;
+}
+
+inline int64_t Product(const std::vector<int64_t>& dims) {
+  int64_t total = 1;
+  for (int64_t dim : dims) {
+    total *= dim;
+  }
+  return total;
+}
+
+// layer_norm returns three tensors (out, mean, variance). The per-op kernel
+// only fills `out`, but a fused region must name every yielded value, so the
+// reductions are emitted and the mean/variance results are shaped explicitly.
+inline bool EmitLayerNorm(Emitter* e, pir::Operation* op, std::string* error) {
+  const std::string name = op->name();
+  std::vector<int64_t> out_dims;
+  std::string out_elem;
+  if (!ValueInfo(op->result(0), &out_dims, &out_elem) || out_elem != e->elem()) {
+    *error = name + ": unsupported result type";
+    return false;
+  }
+  int64_t axis = 1;
+  if (!AttrInt(op, "begin_norm_axis", 1, &axis)) {
+    *error = name + ": begin_norm_axis is not an integer";
+    return false;
+  }
+  double epsilon = 1e-5;
+  if (!AttrFloat(op, "epsilon", 1e-5, &epsilon)) {
+    *error = name + ": epsilon is not a float";
+    return false;
+  }
+
+  auto lookup = [&](size_t index, std::string* ssa,
+                    std::vector<int64_t>* dims) -> bool {
+    if (op->num_operands() <= index) {
+      return false;
+    }
+    pir::Value value = op->operand_source(index);
+    auto it = e->names.find(value);
+    if (it == e->names.end()) {
+      return false;
+    }
+    std::string elem;
+    if (!ValueInfo(value, dims, &elem) || elem != e->elem()) {
+      return false;
+    }
+    *ssa = it->second;
+    return true;
+  };
+
+  std::string x;
+  std::vector<int64_t> dims;
+  if (!lookup(0, &x, &dims)) {
+    *error = name + ": operand is not an emitted value";
+    return false;
+  }
+  const int rank = static_cast<int>(dims.size());
+  if (axis < 0) {
+    axis += rank;
+  }
+  if (axis < 0 || axis >= rank || rank == 0) {
+    *error = name + ": invalid begin_norm_axis";
+    return false;
+  }
+  int64_t rows = 1;
+  int64_t cols = 1;
+  for (int i = 0; i < rank; ++i) {
+    if (i < axis) {
+      rows *= dims[i];
+    } else {
+      cols *= dims[i];
+    }
+  }
+
+  const std::vector<int64_t> flat_dims = {rows, cols};
+  const std::vector<int64_t> row_dims = {rows};
+  const std::string flat_type =
+      pxla::TensorType(flat_dims, e->elem().c_str());
+  const std::string row_type = pxla::TensorType(row_dims, e->elem().c_str());
+  const std::string scalar_type = "tensor<" + e->elem() + ">";
+
+  auto reshape = [&](const std::string& value,
+                     const std::vector<int64_t>& from,
+                     const std::vector<int64_t>& to) {
+    if (from == to) {
+      return value;
+    }
+    const std::string out = e->New();
+    e->body += "    " + out + " = stablehlo.reshape " + value + " : (" +
+               pxla::TensorType(from, e->elem().c_str()) + ") -> " +
+               pxla::TensorType(to, e->elem().c_str()) + "\n";
+    return out;
+  };
+  auto constant = [&](const std::string& literal, const std::string& type) {
+    const std::string out = e->New();
+    e->body += "    " + out + " = stablehlo.constant dense<" + literal +
+               "> : " + type + "\n";
+    return out;
+  };
+  auto broadcast_row = [&](const std::string& value) {
+    const std::string out = e->New();
+    e->body += "    " + out + " = stablehlo.broadcast_in_dim " + value +
+               ", dims = [0] : (" + row_type + ") -> " + flat_type + "\n";
+    return out;
+  };
+
+  const std::string flat = reshape(x, dims, flat_dims);
+
+  std::ostringstream cols_text;
+  cols_text.precision(9);
+  cols_text << static_cast<double>(cols) << ".0";
+  std::vector<int64_t> reduced;
+  const std::string sum = EmitReduceAxis(
+      e, "add", "0.0", flat, flat_dims, 1, &reduced);
+  const std::string count = constant(cols_text.str(), row_type);
+  const std::string mean = EmitBinary(
+      e, "divide", sum, row_dims, count, row_dims, row_dims);
+  const std::string mean_broadcast = broadcast_row(mean);
+  const std::string centered =
+      EmitBinary(e, "subtract", flat, flat_dims, mean_broadcast, flat_dims,
+                 flat_dims);
+  const std::string squared =
+      EmitBinary(e, "multiply", centered, flat_dims, centered, flat_dims,
+                 flat_dims);
+  const std::string var_sum =
+      EmitReduceAxis(e, "add", "0.0", squared, flat_dims, 1, &reduced);
+  const std::string variance = EmitBinary(
+      e, "divide", var_sum, row_dims, count, row_dims, row_dims);
+
+  std::ostringstream eps_text;
+  eps_text.precision(9);
+  eps_text << epsilon;
+  std::string eps_literal = eps_text.str();
+  if (eps_literal.find_first_of(".eE") == std::string::npos) {
+    eps_literal += ".0";
+  }
+  const std::string eps_row = constant(eps_literal, row_type);
+  const std::string var_eps = EmitBinary(
+      e, "add", variance, row_dims, eps_row, row_dims, row_dims);
+  const std::string rstd = EmitUnary(e, "rsqrt", var_eps, row_dims);
+  const std::string rstd_broadcast = broadcast_row(rstd);
+  std::string norm = EmitBinary(e, "multiply", centered, flat_dims,
+                                rstd_broadcast, flat_dims, flat_dims);
+
+  // Optional scale / bias: 1-D over the normalised dims, sometimes written as
+  // a multi-dim tensor with the same element count.
+  for (size_t index = 1; index <= 2; ++index) {
+    if (op->num_operands() <= index) {
+      break;
+    }
+    pir::Value value = op->operand_source(index);
+    if (!value || !value.type() || value.type().isa<pir::UndefinedType>()) {
+      continue;
+    }
+    std::string ssa;
+    std::vector<int64_t> arg_dims;
+    if (!lookup(index, &ssa, &arg_dims)) {
+      *error = name + ": scale/bias is not an emitted value";
+      return false;
+    }
+    const int64_t elements = Product(arg_dims);
+    if (elements != cols && elements != 1) {
+      *error = name + ": scale/bias size does not match the normalised dims";
+      return false;
+    }
+    std::string aligned = ssa;
+    std::vector<int64_t> aligned_dims = arg_dims;
+    if (elements == cols && arg_dims != std::vector<int64_t>{cols}) {
+      aligned = reshape(ssa, arg_dims, {cols});
+      aligned_dims = {cols};
+    }
+    std::string broadcast;
+    if (elements == 1) {
+      broadcast = e->New();
+      e->body += "    " + broadcast + " = stablehlo.broadcast_in_dim " +
+                 aligned + ", dims = [] : (" +
+                 pxla::TensorType(aligned_dims, e->elem().c_str()) + ") -> " +
+                 flat_type + "\n";
+    } else {
+      broadcast = e->New();
+      e->body += "    " + broadcast + " = stablehlo.broadcast_in_dim " +
+                 aligned + ", dims = [1] : (" +
+                 pxla::TensorType(aligned_dims, e->elem().c_str()) + ") -> " +
+                 flat_type + "\n";
+    }
+    norm = EmitBinary(e, index == 1 ? "multiply" : "add", norm, flat_dims,
+                      broadcast, flat_dims, flat_dims);
+  }
+
+  e->names[op->result(0)] = reshape(norm, flat_dims, out_dims);
+  if (op->num_results() > 1) {
+    std::vector<int64_t> mean_dims;
+    std::string elem;
+    if (!ValueInfo(op->result(1), &mean_dims, &elem) ||
+        Product(mean_dims) != rows) {
+      *error = name + ": cannot shape the mean result";
+      return false;
+    }
+    e->names[op->result(1)] = reshape(mean, row_dims, mean_dims);
+  }
+  if (op->num_results() > 2) {
+    std::vector<int64_t> variance_dims;
+    std::string elem;
+    if (!ValueInfo(op->result(2), &variance_dims, &elem) ||
+        Product(variance_dims) != rows) {
+      *error = name + ": cannot shape the variance result";
+      return false;
+    }
+    e->names[op->result(2)] = reshape(variance, row_dims, variance_dims);
+  }
+  return true;
+}
+
+
 // Emits one op; returns false with a message the caller can log before it
 // falls back to per-op kernels.
 inline bool EmitOp(Emitter* e, pir::Operation* op, std::string* error) {
   const std::string name = op->name();
+  if (name == "pd_op.layer_norm") {
+    return EmitLayerNorm(e, op, error);
+  }
   const size_t num_results = op->num_results();
   if (num_results != 1) {
     *error = name + ": expected 1 result, got " + std::to_string(num_results);

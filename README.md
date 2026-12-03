@@ -49,7 +49,7 @@ PaddleCustomDevice 插件  (device_type = "tpu")
 - ✅ 确认 **第一阶段无需修改 Paddle 源码**（详见 references/vendor-analysis.md）。
 - ✅ **add / matmul 已在 `paddle.set_device("tpu")` 下端到端跑通**（`poc/xla-plugin/`），结果与 numpy 一致。
 - ✅ **算子覆盖**：`add` / `subtract` / `multiply` / `divide`（含 NumPy 广播）/ `relu` / `scale` / `transpose` / `conv1d` / `conv2d`（含 stride/padding/dilation/groups）/ `softmax` / `gelu` / `layer_norm` / `matmul`（含转置、批量维与精度档位）/ `contiguous`。
-- ✅ **Custom Engine 子图融合**：子图整块翻译成一张 StableHLO、一次 PJRT Execute；matmul（含批量）、gelu、softmax 与两层 MLP（6 算子/1 region）均与逐算子一致，稳态 1.2–2.4x（`tests/test_engine.py`，2026-12-03）。
+- ✅ **Custom Engine 子图融合**：子图整块翻译成一张 StableHLO、一次 PJRT Execute；matmul（含批量）、gelu、softmax、layer_norm 与两层 MLP（6 算子/1 region）均与逐算子一致，稳态 1.2–2.4x（`tests/test_engine.py`，2026-12-03）。
 - ✅ **设备内存常驻**：kernel 之间直接传递 PJRT_Buffer，`add` 端到端 9 → 157 GB/s，2048³ matmul 2.9 → 20.4 TFLOPS。
 - ✅ **matmul 精度档位运行时可切换**（`PXLA_MATMUL_PRECISION` / `paddle_xla.set_matmul_precision`）。
 - ✅ **MNIST MLP 端到端对齐**：CPU 训练、TPU 推理，准确率均为 0.9448、预测 100% 一致、最大 logit 差 7.6e-06（热态 20 ms / 10000 张）。

@@ -40,6 +40,14 @@ CASES = {
     "gelu": {"x": [8, 16], "y": [16, 32], "b": [32]},
     # softmax over the last axis after a linear layer (attention scores).
     "softmax": {"x": [4, 8], "y": [8, 8], "b": [8]},
+    # layer_norm over the last axis after a linear layer (three results).
+    "layer_norm": {
+        "x": [2, 4, 8],
+        "y": [8, 8],
+        "b": [8],
+        "scale": [8],
+        "bias": [8],
+    },
     # Two linear+relu layers: one region of six ops, five graph inputs.
     "mlp2": {
         "x": [8, 16],
@@ -51,6 +59,7 @@ CASES = {
 }
 
 CASES["gelu"]["kind"] = "gelu"
+CASES["layer_norm"]["kind"] = "layer_norm"
 CASES["softmax"]["kind"] = "softmax"
 CASES["mlp2"]["kind"] = "mlp2"
 
@@ -77,6 +86,14 @@ def build_program(case):
                 out = paddle.nn.functional.gelu(z)
             elif shapes.get("kind") == "softmax":
                 out = paddle.nn.functional.softmax(z, axis=-1)
+            elif shapes.get("kind") == "layer_norm":
+                scale = paddle.static.data(
+                    "scale", shapes["scale"], "float32"
+                )
+                bias = paddle.static.data("bias", shapes["bias"], "float32")
+                out = paddle.nn.functional.layer_norm(
+                    z, shapes["bias"], weight=scale, bias=bias
+                )
             else:
                 out = relu(z)
     return main_program, startup_program, out
@@ -101,6 +118,11 @@ def expected_output(case, feed):
     if kind == "softmax":
         shifted = np.exp(z - z.max(axis=-1, keepdims=True))
         return shifted / shifted.sum(axis=-1, keepdims=True)
+    if kind == "layer_norm":
+        mean = z.mean(axis=-1, keepdims=True)
+        var = z.var(axis=-1, keepdims=True)
+        norm = (z - mean) / np.sqrt(var + 1e-5)
+        return norm * feed["scale"] + feed["bias"]
     return np.maximum(z, 0)
 
 
@@ -165,7 +187,7 @@ def main():
     if failures:
         print("\nRESULT: FAIL")
         return 1
-    print("OK   fused matmul+add+relu matches numpy in every case")
+    print("OK   fused result matches numpy in every case")
     print("OK   fused path matches per-op path in every case")
     print("\nRESULT: PASS")
     return 0

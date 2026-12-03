@@ -711,9 +711,10 @@ jax/tensorflow 会和我们的 custom device 抢 PJRT client**，测试脚本必
 
 `matmul + add + relu` 会被收成一个 `custom_engine.tpu_engine` op，整块翻译成一张
 StableHLO，PJRT 编译一次、执行一次。`tests/test_engine.py` 同时跑逐算子与融合两条路径，
-覆盖六种形态：2-D matmul、批量×批量、批量×2-D、两层 MLP（六算子一个 region、五个
-输入）、gelu、softmax。结果全部与逐算子一致（≤3.8e-06），稳态 1.33–1.57 ms → 0.81–0.99 ms，
-1.2–2.44x——算子越碎、断点越多，融合收益越大（MLP 那条 2.44x，gelu 链 1.84x）。
+覆盖七种形态：2-D matmul、批量×批量、批量×2-D、两层 MLP（六算子一个 region、五个
+输入）、gelu、softmax、layer_norm（三输出）。结果全部与逐算子一致（≤3.8e-06），
+稳态 1.33–1.57 ms → 0.81–1.03 ms，1.2–2.44x——算子越碎、断点越多，融合收益越大
+（MLP 2.44x、gelu 1.84x）。
 
 ### 分层：翻译放在 translate 时，运行期只搬 buffer
 
@@ -726,7 +727,7 @@ StableHLO，PJRT 编译一次、执行一次。`tests/test_engine.py` 同时跑�
   `{mlir, output_dims}`，execute 只做 alloc / upload / Execute / adopt。
 
 `engine/hlo_from_pir.h` 是纯 header 的发射器，支持 add/subtract/multiply/divide（NumPy 广播）、
-relu、gelu（erf/tanh 两版）、softmax（任意 axis）、
+relu、gelu（erf/tanh 两版）、softmax（任意 axis）、layer_norm（同时产出 out/mean/variance）、
 matmul（任意 rank≥2：同 rank 走 batching_dims，x 带 batch 而 y 为 2-D 时摊平 batch 维；
 含 transpose_x/y 与精度档位）。新增算子只要在这里加一个分支。
 
@@ -747,6 +748,14 @@ matmul（任意 rank≥2：同 rank 走 batching_dims，x 带 batch 而 y 为 2-
    `tensor->dims()` 为空、`data()` 为 0，直接 Alloc + SetDevice 会得到空张量。
    在 build 时从 `AllocatedDenseTensorType` 记下静态 shape，execute 里先 `Resize` 再 `Alloc`。
 
+### layer_norm：三输出也要全部命名
+
+`layer_norm` 有三个 result，融合时不能只翻译 `out`——region 的 `cf.yield` 会把三个值都
+交出来。做法是：reshape 到 `(rows, cols)` 后求 mean/variance，`rstd` 与 scale/bias 都在
+扁平域里算完，再把 mean/variance reshape 回各自的静态 result shape（Paddle 可能给
+`[2,4,1]` 这种带 1 的形状，按元素数校验）。scale/bias 支持标量、`[cols]`、以及元素数为
+`cols` 的多维张量。实测 3.6e-07 对齐，融合 1.44x。
+
 ### softmax / gelu 也进了发射器
 
 `softmax` 用 reduce(max) → broadcast → subtract → exponential → reduce(add) → divide，
@@ -762,9 +771,9 @@ axis 支持任意维（reduced 维度用显式轴列表广播，不能依赖右�
 
 ### 现状与下一步
 
-- 融合白名单 = 发射器支持集：add/subtract/multiply/divide/relu/gelu/softmax/matmul
-  （含批量与摊平）。
+- 融合白名单 = 发射器支持集：add/subtract/multiply/divide/relu/gelu/softmax/layer_norm/
+  matmul（含批量与摊平）。
   未支持算子会让整个 group 放弃融合，不会产生错误结果。
-- 下一步优先补 layer_norm（三输出，mean/variance 目前只在前向可用）与 concat/pad/cast
-  这类能减少断图的算子，再拿真实模型量"每个模型断几次图"。目前 `test_engine.py` 的 MLP 用例已经是 6 算子/1 region，
+- 下一步优先补 concat/pad/cast/slice 这类能减少断图的算子，再拿真实模型量
+  "每个模型断几次图"。layer_norm 的 mean/variance 现在已按静态 shape 产出（前向可用）。目前 `test_engine.py` 的 MLP 用例已经是 6 算子/1 region，
   且只用了 5 个图输入——可当作后续断图统计的基线。
