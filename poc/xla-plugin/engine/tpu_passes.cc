@@ -53,7 +53,8 @@ bool IsSupportedByTpu(const pir::Operation &op) {
 bool IsSupportedName(const std::string &name) {
   return name == "pd_op.add" || name == "pd_op.multiply" ||
          name == "pd_op.subtract" || name == "pd_op.relu" ||
-         name == "pd_op.matmul";
+         name == "pd_op.matmul" || name == "pd_op.softmax" ||
+         name == "pd_op.gelu";
 }
 
 class TpuOpMarkerPass : public pir::Pass {

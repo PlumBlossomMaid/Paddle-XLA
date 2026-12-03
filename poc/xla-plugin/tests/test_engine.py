@@ -9,6 +9,7 @@ the fused result against NumPy and against the per-op path, and prints the
 timing ratio. Exits non-zero on mismatch.
 """
 
+import math
 import sys
 import time
 
@@ -16,6 +17,8 @@ import numpy as np
 import paddle
 
 from device_utils import num_devices
+
+_erf = np.vectorize(math.erf)
 
 PASSES = ",".join(
     [
@@ -33,6 +36,10 @@ CASES = {
     "matmul_batched": {"x": [2, 3, 4], "y": [2, 4, 5], "b": [5]},
     # Batched x times a 2-D weight (the (B, T, D) @ (D, H) MLP shape).
     "matmul_flat": {"x": [4, 3, 8], "y": [8, 5], "b": [5]},
+    # gelu after a linear layer (Transformer MLP activation).
+    "gelu": {"x": [8, 16], "y": [16, 32], "b": [32]},
+    # softmax over the last axis after a linear layer (attention scores).
+    "softmax": {"x": [4, 8], "y": [8, 8], "b": [8]},
     # Two linear+relu layers: one region of six ops, five graph inputs.
     "mlp2": {
         "x": [8, 16],
@@ -43,6 +50,10 @@ CASES = {
     },
 }
 
+CASES["gelu"]["kind"] = "gelu"
+CASES["softmax"]["kind"] = "softmax"
+CASES["mlp2"]["kind"] = "mlp2"
+
 
 def build_program(case):
     shapes = CASES[case]
@@ -51,7 +62,7 @@ def build_program(case):
     relu = paddle.nn.functional.relu
     with paddle.static.program_guard(main_program, startup_program):
         x = paddle.static.data("x", shapes["x"], "float32")
-        if "w1" in shapes:
+        if shapes.get("kind") == "mlp2":
             w1 = paddle.static.data("w1", shapes["w1"], "float32")
             b1 = paddle.static.data("b1", shapes["b1"], "float32")
             w2 = paddle.static.data("w2", shapes["w2"], "float32")
@@ -61,23 +72,36 @@ def build_program(case):
         else:
             y = paddle.static.data("y", shapes["y"], "float32")
             b = paddle.static.data("b", shapes["b"], "float32")
-            out = relu(paddle.add(paddle.matmul(x, y), b))
+            z = paddle.add(paddle.matmul(x, y), b)
+            if shapes.get("kind") == "gelu":
+                out = paddle.nn.functional.gelu(z)
+            elif shapes.get("kind") == "softmax":
+                out = paddle.nn.functional.softmax(z, axis=-1)
+            else:
+                out = relu(z)
     return main_program, startup_program, out
 
 
 def make_feed(case, rng):
-    shapes = CASES[case]
     return {
         name: rng.standard_normal(dims).astype("float32")
-        for name, dims in shapes.items()
+        for name, dims in CASES[case].items()
+        if name != "kind"
     }
 
 
-def expected_output(feed):
-    if "w1" in feed:
+def expected_output(case, feed):
+    kind = CASES[case].get("kind")
+    if kind == "mlp2":
         hidden = np.maximum(feed["x"] @ feed["w1"] + feed["b1"], 0)
         return np.maximum(hidden @ feed["w2"] + feed["b2"], 0)
-    return np.maximum(feed["x"] @ feed["y"] + feed["b"], 0)
+    z = feed["x"] @ feed["y"] + feed["b"]
+    if kind == "gelu":
+        return 0.5 * z * (1.0 + _erf(z / np.sqrt(2.0)))
+    if kind == "softmax":
+        shifted = np.exp(z - z.max(axis=-1, keepdims=True))
+        return shifted / shifted.sum(axis=-1, keepdims=True)
+    return np.maximum(z, 0)
 
 
 def run_once(case, enabled, feed, warmup=3, iterations=20):
@@ -112,7 +136,7 @@ def main():
     failures = 0
     for case, shapes in CASES.items():
         feed = make_feed(case, rng)
-        expected = expected_output(feed)
+        expected = expected_output(case, feed)
 
         per_op, per_op_time = run_once(case, False, feed)
         fused, fused_time = run_once(case, True, feed)

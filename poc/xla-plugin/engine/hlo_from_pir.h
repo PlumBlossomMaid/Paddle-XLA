@@ -159,6 +159,118 @@ inline bool AttrBool(pir::Operation* op, const char* name, bool* out) {
   return false;
 }
 
+inline bool AttrInt(pir::Operation* op, const char* name, int64_t def,
+                    int64_t* out) {
+  if (!op->HasAttribute(name)) {
+    *out = def;
+    return true;
+  }
+  auto attr = op->attribute(name);
+  if (auto value = attr.dyn_cast<pir::Int32Attribute>()) {
+    *out = value.data();
+    return true;
+  }
+  if (auto value = attr.dyn_cast<pir::Int64Attribute>()) {
+    *out = value.data();
+    return true;
+  }
+  return false;
+}
+
+// Broadcasts a value whose dims are the trailing dims of `out_dims`.
+inline std::string BroadcastSubset(Emitter* e,
+                                   const std::string& name,
+                                   const std::vector<int64_t>& in_dims,
+                                   const std::vector<int64_t>& out_dims) {
+  if (in_dims == out_dims) {
+    return name;
+  }
+  const size_t offset = out_dims.size() - in_dims.size();
+  std::string axes;
+  for (size_t i = 0; i < in_dims.size(); ++i) {
+    if (i != 0) {
+      axes += ", ";
+    }
+    axes += std::to_string(offset + i);
+  }
+  const std::string out = e->New();
+  e->body += "    " + out + " = stablehlo.broadcast_in_dim " + name +
+             ", dims = [" + axes + "] : (" +
+             pxla::TensorType(in_dims, e->elem().c_str()) + ") -> " +
+             pxla::TensorType(out_dims, e->elem().c_str()) + "\n";
+  return out;
+}
+
+// Broadcasts a reduction result back over `axis` (the dropped dimension).
+inline std::string BroadcastReduced(Emitter* e,
+                                    const std::string& name,
+                                    const std::vector<int64_t>& in_dims,
+                                    const std::vector<int64_t>& out_dims,
+                                    int axis) {
+  std::string axes;
+  int pos = 0;
+  for (int i = 0; i < static_cast<int>(out_dims.size()); ++i) {
+    if (i == axis) {
+      continue;
+    }
+    if (pos++ != 0) {
+      axes += ", ";
+    }
+    axes += std::to_string(i);
+  }
+  const std::string out = e->New();
+  e->body += "    " + out + " = stablehlo.broadcast_in_dim " + name +
+             ", dims = [" + axes + "] : (" +
+             pxla::TensorType(in_dims, e->elem().c_str()) + ") -> " +
+             pxla::TensorType(out_dims, e->elem().c_str()) + "\n";
+  return out;
+}
+
+inline std::string EmitUnary(Emitter* e,
+                             const char* op,
+                             const std::string& value,
+                             const std::vector<int64_t>& dims) {
+  const std::string out = e->New();
+  e->body += "    " + out + " = stablehlo." + op + " " + value + " : " +
+             pxla::TensorType(dims, e->elem().c_str()) + "\n";
+  return out;
+}
+
+// Generic reduce over one axis; `init` is the identity literal for `op`.
+inline std::string EmitReduceAxis(Emitter* e,
+                                  const char* op,
+                                  const char* init_literal,
+                                  const std::string& value,
+                                  const std::vector<int64_t>& dims,
+                                  int axis,
+                                  std::vector<int64_t>* reduced_dims) {
+  reduced_dims->clear();
+  for (int i = 0; i < static_cast<int>(dims.size()); ++i) {
+    if (i != axis) {
+      reduced_dims->push_back(dims[i]);
+    }
+  }
+  const std::string in_type =
+      pxla::TensorType(dims, e->elem().c_str());
+  const std::string out_type =
+      pxla::TensorType(*reduced_dims, e->elem().c_str());
+  const std::string scalar = "tensor<" + e->elem() + ">";
+  const std::string init = e->New();
+  e->body += "    " + init + " = stablehlo.constant dense<" + init_literal +
+             "> : " + scalar + "\n";
+  const std::string out = e->New();
+  e->body += "    " + out + " = \"stablehlo.reduce\"(" + value + ", " + init +
+             ") ({\n";
+  e->body += "    ^bb0(%ra: " + scalar + ", %rb: " + scalar + "):\n";
+  e->body += "      %rr = stablehlo." + std::string(op) + " %ra, %rb : " +
+             scalar + "\n";
+  e->body += "      \"stablehlo.return\"(%rr) : (" + scalar + ") -> ()\n";
+  e->body += "    }) {dimensions = array<i64: " + std::to_string(axis) +
+             ">} : (" + in_type + ", " + scalar + ") -> " + out_type + "\n";
+  return out;
+}
+
+
 // Emits one op; returns false with a message the caller can log before it
 // falls back to per-op kernels.
 inline bool EmitOp(Emitter* e, pir::Operation* op, std::string* error) {
@@ -353,6 +465,94 @@ inline bool EmitOp(Emitter* e, pir::Operation* op, std::string* error) {
              std::to_string(x_dims.size()) + " x " +
              std::to_string(y_dims.size());
     return false;
+  }
+
+  if (name == "pd_op.softmax") {
+    int64_t axis = -1;
+    if (!AttrInt(op, "axis", -1, &axis)) {
+      *error = name + ": axis is not an integer attribute";
+      return false;
+    }
+    std::string x;
+    std::vector<int64_t> dims;
+    if (!operand(0, &x, &dims)) {
+      *error = name + ": operand is not an emitted value";
+      return false;
+    }
+    const int rank = static_cast<int>(dims.size());
+    if (axis < 0) {
+      axis += rank;
+    }
+    if (rank == 0 || axis < 0 || axis >= rank) {
+      *error = name + ": invalid axis " + std::to_string(axis);
+      return false;
+    }
+    std::vector<int64_t> reduced;
+    const std::string max_value = EmitReduceAxis(
+        e, "maximum", "-3.402823466e+38", x, dims, static_cast<int>(axis),
+        &reduced);
+    const std::string max_broadcast =
+        BroadcastReduced(e, max_value, reduced, dims, static_cast<int>(axis));
+    const std::string centered =
+        EmitBinary(e, "subtract", x, dims, max_broadcast, dims, dims);
+    const std::string exponent = EmitUnary(e, "exponential", centered, dims);
+    const std::string sum = EmitReduceAxis(
+        e, "add", "0.0", exponent, dims, static_cast<int>(axis), &reduced);
+    const std::string sum_broadcast =
+        BroadcastReduced(e, sum, reduced, dims, static_cast<int>(axis));
+    const std::string result =
+        EmitBinary(e, "divide", exponent, dims, sum_broadcast, dims, dims);
+    e->names[op->result(0)] = result;
+    return true;
+  }
+
+  if (name == "pd_op.gelu") {
+    bool approximate = false;
+    if (!AttrBool(op, "approximate", &approximate)) {
+      *error = name + ": approximate is not a boolean attribute";
+      return false;
+    }
+    std::string x;
+    std::vector<int64_t> dims;
+    if (!operand(0, &x, &dims)) {
+      *error = name + ": operand is not an emitted value";
+      return false;
+    }
+    const std::string type = pxla::TensorType(dims, e->elem().c_str());
+    auto constant = [&](const char* literal) {
+      const std::string value = e->New();
+      e->body += "    " + value + " = stablehlo.constant dense<" + literal +
+                 "> : " + type + "\n";
+      return value;
+    };
+    std::string cdf;
+    if (approximate) {
+      const std::string squared = EmitBinary(e, "multiply", x, dims, x, dims, dims);
+      const std::string cubed =
+          EmitBinary(e, "multiply", squared, dims, x, dims, dims);
+      const std::string scaled =
+          EmitBinary(e, "multiply", cubed, dims, constant("0.044715"), dims, dims);
+      const std::string inner =
+          EmitBinary(e, "add", x, dims, scaled, dims, dims);
+      const std::string tilted = EmitBinary(
+          e, "multiply", inner, dims, constant("0.7978845608028654"), dims, dims);
+      const std::string tanh = EmitUnary(e, "tanh", tilted, dims);
+      cdf = EmitBinary(e, "add", constant("1.0"), dims, tanh, dims, dims);
+    } else {
+      const std::string scaled = EmitBinary(
+          e, "multiply", x, dims, constant("0.7071067811865476"), dims, dims);
+      const std::string erf = e->New();
+      // CHLO is not registered in this pipeline's target, but the XLA
+      // compiler legalises it; the result type is mandatory in this syntax.
+      e->body += "    " + erf + " = chlo.erf " + scaled + " : " + type + " -> " +
+                 type + "\n";
+      cdf = EmitBinary(e, "add", constant("1.0"), dims, erf, dims, dims);
+    }
+    const std::string half =
+        EmitBinary(e, "multiply", x, dims, constant("0.5"), dims, dims);
+    e->names[op->result(0)] =
+        EmitBinary(e, "multiply", half, dims, cdf, dims, dims);
+    return true;
   }
 
   *error = name + ": no StableHLO emitter";
