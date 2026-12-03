@@ -31,10 +31,10 @@
 
 ## Phase 3 — 图级编译（Custom Engine）
 
-- [ ] 实现 InitPluginCustomEngine 四个接口
-- [ ] PIR 子图标记与抽取 pass
-- [ ] 子图 -> HLO -> PJRT 整图编译执行
-- [ ] 性能对比与回归
+- [x] 实现 InitPluginCustomEngine 四个接口
+- [x] PIR 子图标记与抽取 pass
+- [x] 子图 -> HLO -> PJRT 整图编译执行（首批：add/subtract/multiply/divide/relu/2-D matmul）
+- [x] 性能对比与回归（`tests/test_engine.py`）
 
 ## Phase 4 — 训练与分布式
 

@@ -1,0 +1,406 @@
+// Copyright (c) 2026 Paddle-XLA Authors. All Rights Reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+// Translates a fused PIR block (the body of a builtin.group) into one
+// StableHLO module. Emission happens at translate time, where shapes and
+// attributes are already static, so graph_engine_build only has to compile the
+// text and graph_engine_execute only has to move buffers.
+//
+// Emission is all-or-nothing: an unsupported op makes the caller keep the
+// group unfused (per-op kernels still handle it). That is the L2 fallback.
+
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "hlo.h"
+#include "paddle/fluid/pir/dialect/operator/utils/utils.h"
+#include "paddle/phi/core/dense_tensor.h"
+#include "paddle/pir/include/core/block.h"
+#include "paddle/pir/include/core/builtin_attribute.h"
+#include "paddle/pir/include/core/builtin_type.h"
+#include "paddle/pir/include/core/operation.h"
+#include "paddle/pir/include/core/value.h"
+#include "precision.h"
+
+namespace tpu_engine {
+
+inline const char* ElemOf(phi::DataType dtype) {
+  switch (dtype) {
+    case phi::DataType::FLOAT32:
+      return "f32";
+    case phi::DataType::FLOAT64:
+      return "f64";
+    case phi::DataType::FLOAT16:
+      return "f16";
+    case phi::DataType::BFLOAT16:
+      return "bf16";
+    case phi::DataType::INT32:
+      return "i32";
+    case phi::DataType::INT64:
+      return "i64";
+    default:
+      return nullptr;
+  }
+}
+
+inline std::vector<int64_t> DimsOf(const pir::DenseTensorType& type) {
+  std::vector<int64_t> dims;
+  dims.reserve(type.dims().size());
+  for (int i = 0; i < type.dims().size(); ++i) {
+    dims.push_back(type.dims()[i]);
+  }
+  return dims;
+}
+
+inline bool ValueInfo(pir::Value value,
+                      std::vector<int64_t>* dims,
+                      std::string* elem) {
+  if (!value || !value.type()) {
+    return false;
+  }
+  auto dense = value.type().dyn_cast<pir::DenseTensorType>();
+  if (!dense) {
+    return false;
+  }
+  *dims = DimsOf(dense);
+  const char* name = ElemOf(paddle::dialect::TransToPhiDataType(dense.dtype()));
+  if (name == nullptr) {
+    return false;
+  }
+  *elem = name;
+  // Dynamic shapes cannot be compiled once; leave them to per-op kernels.
+  for (int64_t dim : *dims) {
+    if (dim < 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+class Emitter {
+ public:
+  explicit Emitter(std::string elem) : elem_(std::move(elem)) {}
+
+  std::string New() { return "%" + std::to_string(next_++); }
+
+  const std::string& elem() const { return elem_; }
+
+  std::string body;
+  std::unordered_map<pir::Value, std::string> names;
+
+ private:
+  std::string elem_;
+  int next_ = 0;
+};
+
+inline std::string BroadcastTo(Emitter* e,
+                               const std::string& name,
+                               const std::vector<int64_t>& in_dims,
+                               const std::vector<int64_t>& out_dims) {
+  if (in_dims == out_dims) {
+    return name;
+  }
+  std::string axes;
+  const size_t offset = out_dims.size() - in_dims.size();
+  for (size_t i = 0; i < in_dims.size(); ++i) {
+    if (i != 0) {
+      axes += ", ";
+    }
+    axes += std::to_string(offset + i);
+  }
+  const std::string out = e->New();
+  e->body += "    " + out + " = stablehlo.broadcast_in_dim " + name +
+             ", dims = [" + axes + "] : (" +
+             pxla::TensorType(in_dims, e->elem().c_str()) + ") -> " +
+             pxla::TensorType(out_dims, e->elem().c_str()) + "\n";
+  return out;
+}
+
+inline std::string EmitBinary(Emitter* e,
+                              const char* op,
+                              const std::string& lhs,
+                              const std::vector<int64_t>& lhs_dims,
+                              const std::string& rhs,
+                              const std::vector<int64_t>& rhs_dims,
+                              const std::vector<int64_t>& out_dims) {
+  const std::string a = BroadcastTo(e, lhs, lhs_dims, out_dims);
+  const std::string b = BroadcastTo(e, rhs, rhs_dims, out_dims);
+  const std::string out = e->New();
+  e->body += "    " + out + " = stablehlo." + op + " " + a + ", " + b + " : " +
+             pxla::TensorType(out_dims, e->elem().c_str()) + "\n";
+  return out;
+}
+
+inline bool AttrBool(pir::Operation* op, const char* name, bool* out) {
+  if (!op->HasAttribute(name)) {
+    *out = false;
+    return true;
+  }
+  auto attr = op->attribute(name);
+  if (auto boolean = attr.dyn_cast<pir::BoolAttribute>()) {
+    *out = boolean.data();
+    return true;
+  }
+  return false;
+}
+
+// Emits one op; returns false with a message the caller can log before it
+// falls back to per-op kernels.
+inline bool EmitOp(Emitter* e, pir::Operation* op, std::string* error) {
+  const std::string name = op->name();
+  const size_t num_results = op->num_results();
+  if (num_results != 1) {
+    *error = name + ": expected 1 result, got " + std::to_string(num_results);
+    return false;
+  }
+  std::vector<int64_t> out_dims;
+  std::string out_elem;
+  if (!ValueInfo(op->result(0), &out_dims, &out_elem)) {
+    *error = name + ": unsupported or dynamic result type";
+    return false;
+  }
+  if (out_elem != e->elem()) {
+    *error = name + ": mixed element types are not supported";
+    return false;
+  }
+  const std::string out_name = e->New();
+
+  auto operand = [&](size_t index, std::string* ssa,
+                     std::vector<int64_t>* dims) -> bool {
+    pir::Value value = op->operand_source(index);
+    auto it = e->names.find(value);
+    if (it == e->names.end()) {
+      return false;
+    }
+    std::string elem;
+    if (!ValueInfo(value, dims, &elem) || elem != e->elem()) {
+      return false;
+    }
+    *ssa = it->second;
+    return true;
+  };
+
+  auto finish = [&](const std::string& value) {
+    e->names[op->result(0)] = value;
+  };
+
+  if (name == "pd_op.add" || name == "pd_op.subtract" ||
+      name == "pd_op.multiply" || name == "pd_op.divide") {
+    std::string lhs;
+    std::string rhs;
+    std::vector<int64_t> lhs_dims;
+    std::vector<int64_t> rhs_dims;
+    if (!operand(0, &lhs, &lhs_dims) || !operand(1, &rhs, &rhs_dims)) {
+      *error = name + ": operand is not an emitted value";
+      return false;
+    }
+    const char* hlo_op = name == "pd_op.add"          ? "add"
+                         : name == "pd_op.subtract"   ? "subtract"
+                         : name == "pd_op.multiply"   ? "multiply"
+                                                      : "divide";
+    finish(EmitBinary(e, hlo_op, lhs, lhs_dims, rhs, rhs_dims, out_dims));
+    return true;
+  }
+
+  if (name == "pd_op.relu") {
+    std::string x;
+    std::vector<int64_t> dims;
+    if (!operand(0, &x, &dims)) {
+      *error = name + ": operand is not an emitted value";
+      return false;
+    }
+    const std::string type = pxla::TensorType(out_dims, e->elem().c_str());
+    const std::string zero = e->New();
+    e->body += "    " + zero + " = stablehlo.constant dense<0.0> : " + type +
+               "\n";
+    e->body += "    " + out_name + " = stablehlo.maximum " +
+               BroadcastTo(e, x, dims, out_dims) + ", " + zero + " : " + type +
+               "\n";
+    finish(out_name);
+    return true;
+  }
+
+  if (name == "pd_op.matmul") {
+    bool transpose_x = false;
+    bool transpose_y = false;
+    if (!AttrBool(op, "transpose_x", &transpose_x) ||
+        !AttrBool(op, "transpose_y", &transpose_y)) {
+      *error = name + ": transpose attributes are not booleans";
+      return false;
+    }
+    std::string x;
+    std::string y;
+    std::vector<int64_t> x_dims;
+    std::vector<int64_t> y_dims;
+    if (!operand(0, &x, &x_dims) || !operand(1, &y, &y_dims)) {
+      *error = name + ": operand is not an emitted value";
+      return false;
+    }
+    if (x_dims.size() != 2 || y_dims.size() != 2) {
+      *error = name + ": only 2-D matmul is supported in the engine for now";
+      return false;
+    }
+    auto transpose = [&](const std::string& value,
+                         const std::vector<int64_t>& dims,
+                         std::string* out,
+                         std::vector<int64_t>* out_shape) {
+      const std::vector<int64_t> swapped = {dims[1], dims[0]};
+      const std::string t = e->New();
+      e->body += "    " + t + " = stablehlo.transpose " + value +
+                 ", dims = [1, 0] : (" +
+                 pxla::TensorType(dims, e->elem().c_str()) + ") -> " +
+                 pxla::TensorType(swapped, e->elem().c_str()) + "\n";
+      *out = t;
+      *out_shape = swapped;
+    };
+    if (transpose_x) {
+      transpose(x, x_dims, &x, &x_dims);
+    }
+    if (transpose_y) {
+      transpose(y, y_dims, &y, &y_dims);
+    }
+    const char* precision =
+        pxla::MatmulPrecisionName(pxla::GetMatmulPrecision());
+    e->body += "    " + out_name + " = stablehlo.dot_general " + x + ", " + y +
+               ", contracting_dims = [1] x [0], precision = [" + precision +
+               ", " + precision + "] : (" +
+               pxla::TensorType(x_dims, e->elem().c_str()) + ", " +
+               pxla::TensorType(y_dims, e->elem().c_str()) + ") -> " +
+               pxla::TensorType(out_dims, e->elem().c_str()) + "\n";
+    finish(out_name);
+    return true;
+  }
+
+  *error = name + ": no StableHLO emitter";
+  return false;
+}
+
+// `inputs` are the values entering the group (they become %arg0..N in order),
+// `outputs` the values the group yields. Returns the MLIR text or false when
+// any part of the block cannot be emitted.
+inline bool BuildHloForGroup(pir::Block* block,
+                             const std::vector<pir::Value>& inputs,
+                             const std::vector<pir::Value>& outputs,
+                             std::string* mlir,
+                             std::string* error) {
+  if (inputs.empty() || outputs.empty()) {
+    *error = "group has no inputs or no outputs";
+    return false;
+  }
+  std::vector<std::vector<int64_t>> out_dims(outputs.size());
+  std::vector<std::string> out_elems(outputs.size());
+  for (size_t i = 0; i < outputs.size(); ++i) {
+    if (!ValueInfo(outputs[i], &out_dims[i], &out_elems[i])) {
+      *error = "group output is not a static dense tensor";
+      return false;
+    }
+  }
+  for (const std::string& elem : out_elems) {
+    if (elem != out_elems[0]) {
+      *error = "group outputs have mixed element types";
+      return false;
+    }
+  }
+
+  Emitter e(out_elems[0]);
+  std::string args;
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    std::vector<int64_t> dims;
+    std::string elem;
+    if (!ValueInfo(inputs[i], &dims, &elem) || elem != e.elem()) {
+      *error = "group input is not a static dense tensor of the output type";
+      return false;
+    }
+    const std::string arg = "%arg" + std::to_string(i);
+    e.names[inputs[i]] = arg;
+    if (i != 0) {
+      args += ", ";
+    }
+    args += arg + ": " + pxla::TensorType(dims, e.elem().c_str());
+  }
+
+  for (pir::Operation* op : block->ops()) {
+    if (op->name() == "cf.yield") {
+      continue;  // terminator: outputs come from the group's results
+    }
+    if (!EmitOp(&e, op, error)) {
+      return false;
+    }
+  }
+
+  // Group results are the group op's own values; the mapping to emitted SSA
+  // names goes through the terminator's operands (a single vector operand is
+  // the pir::CombineOp that packs several inner values).
+  pir::Operation* terminator = block->ops().back();
+  if (terminator == nullptr || terminator->name() != "cf.yield") {
+    *error = "group block does not end with cf.yield";
+    return false;
+  }
+  std::vector<std::string> yielded_ssa;
+  for (pir::Value yielded : terminator->operands_source()) {
+    auto it = e.names.find(yielded);
+    if (it != e.names.end()) {
+      yielded_ssa.push_back(it->second);
+      continue;
+    }
+    if (yielded.type().isa<pir::VectorType>()) {
+      pir::Operation* pack = yielded.defining_op();
+      if (pack == nullptr) {
+        *error = "group yields a vector that is not produced by an op";
+        return false;
+      }
+      for (pir::Value element : pack->operands_source()) {
+        auto inner = e.names.find(element);
+        if (inner == e.names.end()) {
+          *error = "group yields a vector element without a name";
+          return false;
+        }
+        yielded_ssa.push_back(inner->second);
+      }
+      continue;
+    }
+    *error = "group yield operand is not an emitted value";
+    return false;
+  }
+  if (yielded_ssa.size() != outputs.size()) {
+    *error = "group yields " + std::to_string(yielded_ssa.size()) +
+             " values but declares " + std::to_string(outputs.size());
+    return false;
+  }
+
+  std::string out_types;
+  std::string out_names;
+  for (size_t i = 0; i < outputs.size(); ++i) {
+    if (i != 0) {
+      out_types += ", ";
+      out_names += ", ";
+    }
+    out_types += pxla::TensorType(out_dims[i], out_elems[i].c_str());
+    out_names += yielded_ssa[i];
+  }
+  if (outputs.size() > 1) {
+    out_types = "(" + out_types + ")";
+  }
+
+  *mlir = "module {\n  func.func @main(" + args + ") -> " + out_types +
+          " {\n" + e.body + "    return " + out_names + " : " + out_types +
+          "\n  }\n}\n";
+  return true;
+}
+
+}  // namespace tpu_engine

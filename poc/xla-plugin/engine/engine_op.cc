@@ -16,8 +16,10 @@
 //
 // Paddle hands us a `builtin.group` (see tpu_passes.cc). `custom_engine_op_lower`
 // rebuilds it as `tpu_engine.tpu_engine_op` with allocated output types and the
-// inner block lowered by paddle::dialect::ProcessBlock. Building and executing
-// the group comes next (graph_engine_build / graph_engine_execute).
+// inner block lowered by paddle::dialect::ProcessBlock. The group body is
+// translated to StableHLO while it is still `pd_op.*` (shapes and attributes
+// static) and carried on the op as the `tpu_hlo` attribute, so build/execute
+// only deal with compilation and buffers.
 
 #include <cstring>
 #include <iostream>
@@ -25,6 +27,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "device_buffer.h"
+#include "engine/hlo_from_pir.h"
 #include "paddle/fluid/custom_engine/custom_engine_ext.h"
 #include "paddle/fluid/framework/new_executor/instruction/custom_engine_instruction.h"
 #include "paddle/fluid/pir/dialect/kernel/ir/kernel_type.h"
@@ -32,6 +36,8 @@
 #include "paddle/fluid/pir/dialect/operator/ir/op_dialect.h"
 #include "paddle/fluid/pir/dialect/operator/utils/utils.h"
 #include "paddle/fluid/pir/transforms/pd_op_to_kernel_pass.h"
+#include "paddle/phi/backends/context_pool.h"
+#include "paddle/phi/core/dense_tensor.h"
 #include "paddle/pir/include/core/builder.h"
 #include "paddle/pir/include/core/builtin_attribute.h"
 #include "paddle/pir/include/core/builtin_dialect.h"
@@ -41,6 +47,7 @@
 #include "paddle/pir/include/core/op_trait.h"
 #include "paddle/pir/include/pass/pass.h"
 #include "paddle/pir/include/pass/pass_registry.h"
+#include "pjrt_runtime.h"
 
 #if defined(_WIN32)
 #define EXPORT_API __declspec(dllexport)
@@ -273,20 +280,216 @@ C_Status TpuEngineLower(C_CustomEngineLowerParams *lower_param) {
   return C_SUCCESS;
 }
 
+struct TpuEngineProgram {
+  std::string mlir;
+  std::vector<std::vector<int64_t>> output_dims;
+};
+
+bool PjrtTypeOf(phi::DataType dtype, PJRT_Buffer_Type *type) {
+  switch (dtype) {
+    case phi::DataType::FLOAT32:
+      *type = PJRT_Buffer_Type_F32;
+      return true;
+    case phi::DataType::FLOAT64:
+      *type = PJRT_Buffer_Type_F64;
+      return true;
+    case phi::DataType::FLOAT16:
+      *type = PJRT_Buffer_Type_F16;
+      return true;
+    case phi::DataType::BFLOAT16:
+      *type = PJRT_Buffer_Type_BF16;
+      return true;
+    case phi::DataType::INT32:
+      *type = PJRT_Buffer_Type_S32;
+      return true;
+    case phi::DataType::INT64:
+      *type = PJRT_Buffer_Type_S64;
+      return true;
+    default:
+      return false;
+  }
+}
+
+std::vector<int64_t> ShapeOf(const phi::DenseTensor &tensor) {
+  std::vector<int64_t> dims(tensor.dims().size());
+  for (int i = 0; i < tensor.dims().size(); ++i) {
+    dims[i] = tensor.dims()[i];
+  }
+  return dims;
+}
+
+// The typed accessor validates the element type, which is wrong here: the
+// side table is keyed by the raw address Paddle handed to the kernel.
+uint8_t *DataOf(const phi::DenseTensor &tensor) {
+  return static_cast<uint8_t *>(const_cast<void *>(tensor.data()));
+}
+
+bool IsCompactTensor(const phi::DenseTensor &tensor) {
+  const auto dims = ShapeOf(tensor);
+  const auto &strides = tensor.strides();
+  int64_t expected = 1;
+  for (int i = static_cast<int>(dims.size()) - 1; i >= 0; --i) {
+    if (strides[i] != expected) {
+      return false;
+    }
+    expected *= dims[i];
+  }
+  return true;
+}
+
+// Engine inputs may be views (transpose only changes strides), so materialise
+// them the same way the per-op kernels do.
+PJRT_Buffer *BufferOf(const phi::DenseTensor &tensor, const char *what) {
+  PJRT_Buffer_Type type;
+  PADDLE_ENFORCE(PjrtTypeOf(tensor.dtype(), &type),
+                 phi::errors::InvalidArgument(
+                     "tpu-engine: unsupported %s dtype %s",
+                     what,
+                     tensor.dtype()));
+  const auto dims = ShapeOf(tensor);
+  if (IsCompactTensor(tensor)) {
+    return pxla::ToDevice(DataOf(tensor), dims, type);
+  }
+  std::vector<int64_t> base_dims;
+  PADDLE_ENFORCE(pxla::DeviceShape(DataOf(tensor), &base_dims),
+                 phi::errors::PreconditionNotMet(
+                     "tpu-engine: non-contiguous %s has no device buffer",
+                     what));
+  const auto &strides = tensor.strides();
+  std::vector<int64_t> stride_values(dims.size());
+  for (size_t i = 0; i < dims.size(); ++i) {
+    stride_values[i] = strides[i];
+  }
+  const char *elem = pxla::ElemName(type);
+  const std::string mlir = pxla::BuildStridedGather(
+      base_dims, dims, stride_values, elem);
+  return pxla::PjrtRuntime::Get().Run(
+      mlir, {pxla::ToDevice(DataOf(tensor), base_dims, type)}, dims,
+      type);
+}
+
+void AdoptOutput(const phi::DenseTensor &tensor, PJRT_Buffer *buffer) {
+  PJRT_Buffer_Type type;
+  PADDLE_ENFORCE(PjrtTypeOf(tensor.dtype(), &type),
+                 phi::errors::InvalidArgument(
+                     "tpu-engine: unsupported output dtype %s",
+                     tensor.dtype()));
+  pxla::SetDevice(DataOf(tensor), buffer, ShapeOf(tensor), type);
+}
+
+// Engine outputs are allocated types by now (kernel dialect), while the
+// emission step still sees plain DenseTensorType.
+bool OutputDims(pir::Type type, std::vector<int64_t> *dims) {
+  if (auto dense = type.dyn_cast<pir::DenseTensorType>()) {
+    *dims = tpu_engine::DimsOf(dense);
+    return true;
+  }
+  if (auto alloc =
+          type.dyn_cast<paddle::dialect::AllocatedDenseTensorType>()) {
+    dims->clear();
+    for (int i = 0; i < alloc.dims().size(); ++i) {
+      dims->push_back(alloc.dims()[i]);
+    }
+    return true;
+  }
+  return false;
+}
+
 C_Status TpuEngineBuild(C_CustomEngineInstruction instruction) {
   auto *inst = reinterpret_cast<paddle::framework::CustomEngineInstruction *>(
       instruction);
-  std::cerr << "[tpu-engine] graph_engine_build not implemented yet (op "
-            << (inst->Operation() ? inst->Operation()->name() : "?") << ")"
-            << std::endl;
-  return C_FAILED;
+  pir::Operation *op = inst->Operation();
+  if (op == nullptr) {
+    std::cerr << "[tpu-engine] graph_engine_build: null operation"
+              << std::endl;
+    return C_FAILED;
+  }
+  if (!op->HasAttribute("tpu_hlo")) {
+    std::cerr << "[tpu-engine] graph_engine_build: " << op->name()
+              << " has no tpu_hlo attribute" << std::endl;
+    return C_FAILED;
+  }
+  const std::string mlir =
+      op->attribute<pir::StrAttribute>("tpu_hlo").AsString();
+  auto *program = new TpuEngineProgram{mlir};
+  // Engine outputs reach execute unshaped: the instruction does not run
+  // infermeta, so record the static shapes now and resize before allocating.
+  for (const pir::Value &value : inst->GetEngineOutputs()) {
+    std::vector<int64_t> dims;
+    PADDLE_ENFORCE(OutputDims(value.type(), &dims),
+                   phi::errors::PreconditionNotMet(
+                       "tpu-engine: output is not a dense tensor"));
+    program->output_dims.push_back(std::move(dims));
+  }
+  inst->SetCustomEngine(program);
+  inst->SetCustomEngineDeleter(
+      [](void *ptr) { delete static_cast<TpuEngineProgram *>(ptr); });
+  std::cout << "[tpu-engine] built program (" << inst->GetEngineInputs().size()
+            << " inputs, " << inst->GetEngineOutputs().size() << " outputs, "
+            << mlir.size() << " bytes of HLO)" << std::endl;
+  return C_SUCCESS;
 }
 
 C_Status TpuEngineExecute(C_CustomEngineInstruction instruction) {
-  (void)instruction;
-  std::cerr << "[tpu-engine] graph_engine_execute not implemented yet"
-            << std::endl;
-  return C_FAILED;
+  auto *inst = reinterpret_cast<paddle::framework::CustomEngineInstruction *>(
+      instruction);
+  auto *program = static_cast<TpuEngineProgram *>(inst->CustomEngine());
+  PADDLE_ENFORCE_NOT_NULL(
+      program,
+      phi::errors::PreconditionNotMet("tpu-engine: build was not called"));
+
+  auto *dev_ctx = phi::DeviceContextPool::Instance().Get(
+      inst->DeviceContext().GetPlace());
+  const auto &input_values = inst->GetEngineInputs();
+  const auto &output_values = inst->GetEngineOutputs();
+  const auto &value_to_tensors = inst->GetEngineValueToTensors();
+
+  std::vector<PJRT_Buffer *> args;
+  args.reserve(input_values.size());
+  for (const pir::Value &value : input_values) {
+    auto it = value_to_tensors.find(value);
+    PADDLE_ENFORCE_NE(
+        it, value_to_tensors.end(),
+        phi::errors::PreconditionNotMet("tpu-engine: input has no tensor"));
+    if (std::getenv("TPU_ENGINE_DEBUG") != nullptr) {
+      std::cerr << "[tpu-engine] execute: input " << args.size()
+                << " dims=" << it->second.front()->dims() << std::endl;
+    }
+    args.push_back(BufferOf(*it->second.front(), "input"));
+  }
+
+  std::vector<phi::DenseTensor *> out_tensors;
+  out_tensors.reserve(output_values.size());
+  for (size_t i = 0; i < output_values.size(); ++i) {
+    auto it = value_to_tensors.find(output_values[i]);
+    PADDLE_ENFORCE_NE(
+        it, value_to_tensors.end(),
+        phi::errors::PreconditionNotMet("tpu-engine: output has no tensor"));
+    phi::DenseTensor *tensor = it->second.front();
+    // The instruction does not run infermeta, so shape the output from the
+    // static type recorded at build time, then allocate like a kernel would.
+    const std::vector<int64_t> &dims = program->output_dims[i];
+    tensor->Resize(phi::DDim(dims.data(), static_cast<int>(dims.size())));
+    dev_ctx->Alloc(tensor, tensor->dtype());
+    if (std::getenv("TPU_ENGINE_DEBUG") != nullptr) {
+      std::cerr << "[tpu-engine] execute: output " << out_tensors.size()
+                << " dims=" << tensor->dims() << " data=" << tensor->data()
+                << std::endl;
+    }
+    out_tensors.push_back(tensor);
+  }
+
+  std::vector<PJRT_Buffer *> results =
+      pxla::PjrtRuntime::Get().RunMulti(
+          program->mlir, args, out_tensors.size());
+  PADDLE_ENFORCE_EQ(results.size(), out_tensors.size(),
+                    phi::errors::PreconditionNotMet(
+                        "tpu-engine: expected %zu results, got %zu",
+                        out_tensors.size(), results.size()));
+  for (size_t i = 0; i < results.size(); ++i) {
+    AdoptOutput(*out_tensors[i], results[i]);
+  }
+  return C_SUCCESS;
 }
 
 }  // namespace
@@ -359,9 +562,28 @@ class TpuReplaceWithEngineOpPattern
       }
     }
 
+    // Emit the whole region as one StableHLO module while shapes and
+    // attributes are still static. If any op has no emitter, leave the group
+    // alone and let the per-op kernels run it (L2 fallback). Emission must
+    // happen before any rewrite, otherwise a false return leaves a dangling op.
+    std::string mlir;
+    std::string why;
+    if (!tpu_engine::BuildHloForGroup(block, inputs, outputs, &mlir, &why)) {
+      if (std::getenv("TPU_ENGINE_DEBUG") != nullptr) {
+        std::cout << "[tpu-engine] skip fusion: " << why << std::endl;
+      }
+      return false;
+    }
+
     auto combine_op = rewriter.Build<pir::CombineOp>(inputs);
     auto engine_op = rewriter.Build<tpu_engine::TpuEngineOp>(
         combine_op.out(), input_names, output_names, output_types);
+    engine_op->set_attribute(
+        "tpu_hlo",
+        pir::StrAttribute::get(pir::IrContext::Instance(), mlir));
+    if (std::getenv("TPU_ENGINE_DEBUG") != nullptr) {
+      std::cout << "[tpu-engine] emitted HLO:\n" << mlir << std::endl;
+    }
     auto split_op = rewriter.Build<pir::SplitOp>(engine_op.out());
 
     for (auto *inner : group_ops) {

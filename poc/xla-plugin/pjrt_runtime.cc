@@ -276,13 +276,22 @@ PJRT_Buffer* PjrtRuntime::Run(const std::string& mlir,
                               const std::vector<PJRT_Buffer*>& inputs,
                               const std::vector<int64_t>& out_dims,
                               PJRT_Buffer_Type out_type) {
+  (void)out_dims;
+  (void)out_type;
+  return RunMulti(mlir, inputs, 1)[0];
+}
+
+std::vector<PJRT_Buffer*> PjrtRuntime::RunMulti(
+    const std::string& mlir,
+    const std::vector<PJRT_Buffer*>& inputs,
+    size_t num_outputs) {
   PJRT_LoadedExecutable* executable = nullptr;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     executable = CompileLocked(mlir);
   }
 
-  std::vector<PJRT_Buffer*> outputs(1, nullptr);
+  std::vector<PJRT_Buffer*> outputs(num_outputs, nullptr);
   PJRT_Buffer* const* argument_lists[1] = {inputs.data()};
   PJRT_Buffer** output_lists[1] = {outputs.data()};
   PJRT_Event* complete_events[1] = {nullptr};
@@ -311,7 +320,7 @@ PJRT_Buffer* PjrtRuntime::Run(const std::string& mlir,
     await.event = complete_events[0];
     Check(api_->PJRT_Event_Await(&await), "PJRT_Event_Await(execute)");
   }
-  return outputs[0];
+  return outputs;
 }
 
 PJRT_LoadedExecutable* PjrtRuntime::CompileLocked(const std::string& mlir) {

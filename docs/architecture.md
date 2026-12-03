@@ -57,6 +57,12 @@
 优点：整图编译，性能模型正确。
 缺点：只覆盖静态图；pass 与 IR 翻译工作量大。
 
+当前状态（2026-12-03）：链路已打通。子图在 `tpu_replace_with_engine_op_pass`
+里就被翻译成一张 StableHLO 文本（`engine/hlo_from_pir.h`，此时 shape 与属性仍是静态的），
+挂在 engine op 的 `tpu_hlo` 属性上；`graph_engine_build` 只做取文本与建对象，
+`graph_engine_execute` 负责申请输出、上传输入、一次 Execute、把结果挂回 device buffer。
+翻译不出来的子图直接不融合，退回逐算子 kernel——这正是 L2 的兜底语义。
+
 ## 关键设计问题
 
 ### 内存模型

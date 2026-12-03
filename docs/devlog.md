@@ -702,3 +702,55 @@ Paddle 3.x 把 conv 合并成统一 kernel（`strings libpaddle.so | grep '^conv
 
 另外记一条 Kaggle 特有的坑：Kaggle 的 TPU 环境默认给 TF/JAX，**同一个进程里 import
 jax/tensorflow 会和我们的 custom device 抢 PJRT client**，测试脚本必须避免，必要时拆子进程。
+
+## 2026-12-03　Custom Engine 打通：子图 → 一张 StableHLO → 一次 Execute
+
+路线 B 的 `graph_engine_build` / `graph_engine_execute` 不再是 stub。现在开三个 pass：
+
+    FLAGS_enable_custom_engine="tpu_op_marker_pass,tpu_sub_graph_extract_pass,tpu_replace_with_engine_op_pass"
+
+`matmul + add + relu` 会被收成一个 `custom_engine.tpu_engine` op，整块翻译成一张
+StableHLO，PJRT 编译一次、执行一次。`tests/test_engine.py` 同时跑逐算子与融合两条路径：
+最大绝对误差同为 1.9e-06，稳态 `1.467 ms → 0.917 ms`（1.60x；这个图里 matmul 占大头，
+融合省下的是 add/relu 两次 dispatch 与边界搬运）。
+
+### 分层：翻译放在 translate 时，运行期只搬 buffer
+
+关键决定是**把 IR 翻译提前到 `tpu_replace_with_engine_op_pass`**，而不是在
+`graph_engine_build` 里遍历 kernel 方言的 region：
+
+- 翻译需要 shape 与属性，`pd_op.*` 阶段两者都是静态的；到了 kernel 方言还要反查 op 信息。
+- 翻译失败时还没动过 IR，直接 `return false` 不融合即可，天然实现"翻译不出来就逐算子兜底"。
+- 文本挂在 engine op 的 `tpu_hlo` 属性上，跟着 lower 的 attribute 复制走；build 只 `new` 一个
+  `{mlir, output_dims}`，execute 只做 alloc / upload / Execute / adopt。
+
+`engine/hlo_from_pir.h` 是纯 header 的发射器，支持 add/subtract/multiply/divide（NumPy 广播）、
+relu、2-D matmul（含 transpose_x/y 与精度档位）。新增算子只要在这里加一个分支。
+
+### 踩到的四个坑
+
+1. **`op->results()` 不是子图内部的值**。GroupOp 有自己的 result，内部值通过 `cf.yield`
+   返回；把 group result 当 SSA 名去查一定查不到。正确做法是从终结子的 operands 取，
+   单个 `pir::CombineOp` 操作数还要再摊开成元素。
+2. **翻译失败时不能在 `rewriter.Build` 之后返回 false**。先建了 `CombineOp` 再放弃，
+   会留下一个悬空 op，后面报 `kernel output args (0) defs should equal op outputs (1)`。
+   顺序必须是"先翻译、后改 IR"。
+3. **`DenseTensor::data<T>()` 会校验 dtype**。拿 `data<uint8_t>()` 去取 f32 张量会抛
+   `The type of data we are trying to retrieve (uint8) does not match (float32)`；
+   引擎侧要用无类型的 `data()` 再 `const_cast`。
+4. **engine output 在 execute 时还是没有 shape 的**。instruction 不跑 infermeta，
+   `tensor->dims()` 为空、`data()` 为 0，直接 Alloc + SetDevice 会得到空张量。
+   在 build 时从 `AllocatedDenseTensorType` 记下静态 shape，execute 里先 `Resize` 再 `Alloc`。
+
+### 顺带补的运行时能力
+
+- `PjrtRuntime::RunMulti()`：多输出程序（func 返回 tuple）一次拿回所有 buffer，
+  单输出 `Run()` 改成它的特例。
+- 非连续输入（transpose 视图）复用逐算子那套 `stablehlo.gather` materialize。
+
+### 现状与下一步
+
+- 融合白名单 = 发射器支持集：add/subtract/multiply/divide/relu/2-D matmul。
+  未支持算子会让整个 group 放弃融合，不会产生错误结果。
+- 下一步优先补 3-D/批量 matmul（attention 形态）、softmax/gelu/layer_norm（Transformer block
+  一次成图），再拿真实模型量"每个模型断几次图"。

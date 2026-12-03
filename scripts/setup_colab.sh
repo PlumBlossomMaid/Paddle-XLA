@@ -58,6 +58,7 @@ echo "== build + test custom_tpu plugin (expects RESULT: PASS)"
 bash "$ROOT/poc/xla-plugin/build.sh"
 (cd "$ROOT/poc/xla-plugin" && CUSTOM_DEVICE_ROOT="$PWD" $PYTHON tests/test_devices.py)
 (cd "$ROOT/poc/xla-plugin" && CUSTOM_DEVICE_ROOT="$PWD" $PYTHON tests/test_ops.py | tail -3)
+(cd "$ROOT/poc/xla-plugin" && CUSTOM_DEVICE_ROOT="$PWD" $PYTHON tests/test_engine.py | tail -3)
 (cd "$ROOT/poc/xla-plugin" && CUSTOM_DEVICE_ROOT="$PWD" $PYTHON tests/test_mlp.py | tail -2)
 
 echo "== environment ready"

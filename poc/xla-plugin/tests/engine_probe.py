@@ -4,15 +4,15 @@ Usage:
     CUSTOM_DEVICE_ROOT=$(dirname $PWD) python3 tests/engine_probe.py
 
 It enables the three translate passes and runs a small static program. Expected
-output at the current stage:
+output now (see docs/devlog.md, "Custom Engine 打通"):
 
     [tpu-engine] grouping 3 ops: pd_op.matmul pd_op.add pd_op.relu
     [tpu-engine] replaced group with custom_engine.tpu_engine (3 inputs, 1 outputs)
     [tpu-engine] lowered -> custom_engine.tpu_engine (1 inputs, 1 outputs)
-    [tpu-engine] graph_engine_build not implemented yet
+    [tpu-engine] built program (3 inputs, 1 outputs, ~590 bytes of HLO)
+    fetched value: [8. 8. 8. 8.]
 
-`graph_engine_build` / `graph_engine_execute` are still stubs, so the fetched
-value is not meaningful yet; see docs/devlog.md section "Custom Engine 起步".
+The probe reports rather than gates; tests/test_engine.py is the gated version.
 """
 
 import sys

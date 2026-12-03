@@ -65,6 +65,12 @@ class PjrtRuntime {
                    const std::vector<int64_t>& out_dims,
                    PJRT_Buffer_Type out_type);
 
+  // Same as Run() but returns every result of a multi-output program (a
+  // StableHLO function returning a tuple), in order.
+  std::vector<PJRT_Buffer*> RunMulti(const std::string& mlir,
+                                     const std::vector<PJRT_Buffer*>& inputs,
+                                     size_t num_outputs);
+
   void Destroy(PJRT_Buffer* buffer);
 
   // Device memory limits reported by the backend (TPU HBM). Returns false if
