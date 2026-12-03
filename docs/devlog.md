@@ -725,9 +725,10 @@ StableHLO，PJRT 编译一次、执行一次。`tests/test_engine.py` 同时跑�
   `{mlir, output_dims}`，execute 只做 alloc / upload / Execute / adopt。
 
 `engine/hlo_from_pir.h` 是纯 header 的发射器，支持 add/subtract/multiply/divide（NumPy 广播）、
-relu、2-D matmul（含 transpose_x/y 与精度档位）。新增算子只要在这里加一个分支。
+relu、matmul（任意 rank≥2：同 rank 走 batching_dims，x 带 batch 而 y 为 2-D 时摊平 batch 维；
+含 transpose_x/y 与精度档位）。新增算子只要在这里加一个分支。
 
-### 踩到的四个坑
+### 踩到的五个坑
 
 1. **`op->results()` 不是子图内部的值**。GroupOp 有自己的 result，内部值通过 `cf.yield`
    返回；把 group result 当 SSA 名去查一定查不到。正确做法是从终结子的 operands 取，
@@ -738,7 +739,9 @@ relu、2-D matmul（含 transpose_x/y 与精度档位）。新增算子只要在
 3. **`DenseTensor::data<T>()` 会校验 dtype**。拿 `data<uint8_t>()` 去取 f32 张量会抛
    `The type of data we are trying to retrieve (uint8) does not match (float32)`；
    引擎侧要用无类型的 `data()` 再 `const_cast`。
-4. **engine output 在 execute 时还是没有 shape 的**。instruction 不跑 infermeta，
+4. **`dot_general` 的 batching_dims 必须写在 contracting_dims 之前**。顺序写反会报
+   `custom op 'stablehlo.dot_general' expected 'precision'`（pretty form 的属性顺序是固定的）。
+5. **engine output 在 execute 时还是没有 shape 的**。instruction 不跑 infermeta，
    `tensor->dims()` 为空、`data()` 为 0，直接 Alloc + SetDevice 会得到空张量。
    在 build 时从 `AllocatedDenseTensorType` 记下静态 shape，execute 里先 `Resize` 再 `Alloc`。
 
@@ -750,7 +753,7 @@ relu、2-D matmul（含 transpose_x/y 与精度档位）。新增算子只要在
 
 ### 现状与下一步
 
-- 融合白名单 = 发射器支持集：add/subtract/multiply/divide/relu/2-D matmul。
+- 融合白名单 = 发射器支持集：add/subtract/multiply/divide/relu/matmul（含批量与摊平）。
   未支持算子会让整个 group 放弃融合，不会产生错误结果。
-- 下一步优先补 3-D/批量 matmul（attention 形态）、softmax/gelu/layer_norm（Transformer block
-  一次成图），再拿真实模型量"每个模型断几次图"。
+- 下一步优先补 softmax/gelu/layer_norm（Transformer block 一次成图），再拿真实模型量
+  "每个模型断几次图"。

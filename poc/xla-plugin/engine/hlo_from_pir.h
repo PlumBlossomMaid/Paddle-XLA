@@ -251,39 +251,108 @@ inline bool EmitOp(Emitter* e, pir::Operation* op, std::string* error) {
       *error = name + ": operand is not an emitted value";
       return false;
     }
-    if (x_dims.size() != 2 || y_dims.size() != 2) {
-      *error = name + ": only 2-D matmul is supported in the engine for now";
+    if (x_dims.size() < 2 || y_dims.size() < 2) {
+      *error = name + ": operands must have rank >= 2";
       return false;
     }
-    auto transpose = [&](const std::string& value,
-                         const std::vector<int64_t>& dims,
-                         std::string* out,
-                         std::vector<int64_t>* out_shape) {
-      const std::vector<int64_t> swapped = {dims[1], dims[0]};
+    auto transpose_last2 = [&](const std::string& value,
+                               const std::vector<int64_t>& dims,
+                               std::string* out,
+                               std::vector<int64_t>* out_shape) {
+      std::vector<int64_t> perm(dims.size());
+      for (size_t i = 0; i < dims.size(); ++i) {
+        perm[i] = static_cast<int64_t>(i);
+      }
+      std::swap(perm[perm.size() - 1], perm[perm.size() - 2]);
+      std::vector<int64_t> swapped = dims;
+      std::swap(swapped[swapped.size() - 1], swapped[swapped.size() - 2]);
+      std::string perm_text;
+      for (size_t i = 0; i < perm.size(); ++i) {
+        perm_text += (i == 0 ? "" : ", ") + std::to_string(perm[i]);
+      }
       const std::string t = e->New();
-      e->body += "    " + t + " = stablehlo.transpose " + value +
-                 ", dims = [1, 0] : (" +
+      e->body += "    " + t + " = stablehlo.transpose " + value + ", dims = [" +
+                 perm_text + "] : (" +
                  pxla::TensorType(dims, e->elem().c_str()) + ") -> " +
                  pxla::TensorType(swapped, e->elem().c_str()) + "\n";
       *out = t;
       *out_shape = swapped;
     };
     if (transpose_x) {
-      transpose(x, x_dims, &x, &x_dims);
+      transpose_last2(x, x_dims, &x, &x_dims);
     }
     if (transpose_y) {
-      transpose(y, y_dims, &y, &y_dims);
+      transpose_last2(y, y_dims, &y, &y_dims);
     }
     const char* precision =
         pxla::MatmulPrecisionName(pxla::GetMatmulPrecision());
-    e->body += "    " + out_name + " = stablehlo.dot_general " + x + ", " + y +
-               ", contracting_dims = [1] x [0], precision = [" + precision +
-               ", " + precision + "] : (" +
-               pxla::TensorType(x_dims, e->elem().c_str()) + ", " +
-               pxla::TensorType(y_dims, e->elem().c_str()) + ") -> " +
-               pxla::TensorType(out_dims, e->elem().c_str()) + "\n";
-    finish(out_name);
-    return true;
+    const std::string x_type = pxla::TensorType(x_dims, e->elem().c_str());
+    const std::string y_type = pxla::TensorType(y_dims, e->elem().c_str());
+    const std::string out_type =
+        pxla::TensorType(out_dims, e->elem().c_str());
+    const std::string precision_attr =
+        std::string(", precision = [") + precision + ", " + precision + "]";
+
+    if (x_dims.size() == y_dims.size()) {
+      const size_t rank = x_dims.size();
+      std::string batch_attr;
+      if (rank > 2) {
+        std::string lhs_batch;
+        std::string rhs_batch;
+        for (size_t i = 0; i + 2 < rank; ++i) {
+          if (i != 0) {
+            lhs_batch += ", ";
+            rhs_batch += ", ";
+          }
+          lhs_batch += std::to_string(i);
+          rhs_batch += std::to_string(i);
+        }
+        batch_attr = ", batching_dims = [" + lhs_batch + "] x [" + rhs_batch +
+                     "]";
+      }
+      e->body += "    " + out_name + " = stablehlo.dot_general " + x + ", " +
+                 y + batch_attr + ", contracting_dims = [" +
+                 std::to_string(rank - 1) + "] x [" + std::to_string(rank - 2) +
+                 "]" + precision_attr + " : (" + x_type + ", " + y_type +
+                 ") -> " + out_type + "\n";
+      finish(out_name);
+      return true;
+    }
+
+    if (y_dims.size() == 2) {
+      // x has batches: flatten them into one leading dimension, do a 2-D dot,
+      // then restore the output shape. Matches the per-op kernel's strategy.
+      int64_t flat = 1;
+      for (size_t i = 0; i + 2 < x_dims.size(); ++i) {
+        flat *= x_dims[i];
+      }
+      const std::vector<int64_t> lhs_dims = {flat, x_dims[x_dims.size() - 2],
+                                             x_dims[x_dims.size() - 1]};
+      const std::string lhs_type =
+          pxla::TensorType(lhs_dims, e->elem().c_str());
+      std::string lhs = x;
+      if (x_dims.size() != 2) {
+        lhs = e->New();
+        e->body += "    " + lhs + " = stablehlo.reshape " + x + " : (" +
+                   x_type + ") -> " + lhs_type + "\n";
+      }
+      const std::vector<int64_t> dot_dims = {flat, lhs_dims[1], y_dims[1]};
+      const std::string dot_type =
+          pxla::TensorType(dot_dims, e->elem().c_str());
+      const std::string dot = e->New();
+      e->body += "    " + dot + " = stablehlo.dot_general " + lhs + ", " + y +
+                 ", contracting_dims = [2] x [0]" + precision_attr + " : (" +
+                 lhs_type + ", " + y_type + ") -> " + dot_type + "\n";
+      e->body += "    " + out_name + " = stablehlo.reshape " + dot + " : (" +
+                 dot_type + ") -> " + out_type + "\n";
+      finish(out_name);
+      return true;
+    }
+
+    *error = name + ": unsupported operand ranks " +
+             std::to_string(x_dims.size()) + " x " +
+             std::to_string(y_dims.size());
+    return false;
   }
 
   *error = name + ": no StableHLO emitter";
