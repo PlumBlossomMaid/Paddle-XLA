@@ -543,7 +543,23 @@ class TpuReplaceWithEngineOpPattern
         if (!value || !value.type()) continue;
         if (op_set.count(value.defining_op())) continue;
         if (visited.count(value)) continue;
+        // Compile-time integer scalars (concat axis) stay out of the program
+        // args; the emitter reads them from the producing pd_op.full.
+        if (tpu_engine::IsIntScalarConstant(value)) continue;
         visited.insert(value);
+        // builtin.group only accepts a flat vector of dense tensors, so a
+        // packed operand list (concat's inputs) is unpacked here.
+        if (value.type() && value.type().isa<pir::VectorType>()) {
+          pir::Operation *pack = value.defining_op();
+          if (pack != nullptr) {
+            for (pir::Value element : pack->operands_source()) {
+              if (!element || visited.count(element)) continue;
+              visited.insert(element);
+              inputs.push_back(element);
+            }
+            continue;
+          }
+        }
         inputs.push_back(value);
       }
     }

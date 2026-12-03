@@ -711,8 +711,8 @@ jax/tensorflow 会和我们的 custom device 抢 PJRT client**，测试脚本必
 
 `matmul + add + relu` 会被收成一个 `custom_engine.tpu_engine` op，整块翻译成一张
 StableHLO，PJRT 编译一次、执行一次。`tests/test_engine.py` 同时跑逐算子与融合两条路径，
-覆盖九种形态：2-D matmul、批量×批量、批量×2-D、两层 MLP（六算子一个 region、五个
-输入）、gelu、softmax、layer_norm（三输出）、双输出 region、pad（无逐算子 kernel）。结果全部与逐算子一致（≤3.8e-06），
+覆盖十种形态：2-D matmul、批量×批量、批量×2-D、两层 MLP（六算子一个 region、五个
+输入）、gelu、softmax、layer_norm（三输出）、双输出 region、pad、concat。结果全部与逐算子一致（≤3.8e-06），
 稳态 1.33–1.57 ms → 0.81–1.03 ms，1.2–2.44x——算子越碎、断点越多，融合收益越大
 （MLP 2.44x、gelu 1.84x）。
 
@@ -728,7 +728,7 @@ StableHLO，PJRT 编译一次、执行一次。`tests/test_engine.py` 同时跑�
 
 `engine/hlo_from_pir.h` 是纯 header 的发射器，支持 add/subtract/multiply/divide（NumPy 广播）、
 relu、gelu（erf/tanh 两版）、softmax（任意 axis）、layer_norm（同时产出 out/mean/variance）、
-pad、matmul（任意 rank≥2：同 rank 走 batching_dims，x 带 batch 而 y 为 2-D 时摊平 batch 维；
+pad、concat、matmul（任意 rank≥2：同 rank 走 batching_dims，x 带 batch 而 y 为 2-D 时摊平 batch 维；
 含 transpose_x/y 与精度档位）。新增算子只要在这里加一个分支。
 
 ### 踩到的五个坑
@@ -747,6 +747,19 @@ pad、matmul（任意 rank≥2：同 rank 走 batching_dims，x 带 batch 而 y 
 5. **engine output 在 execute 时还是没有 shape 的**。instruction 不跑 infermeta，
    `tensor->dims()` 为空、`data()` 为 0，直接 Alloc + SetDevice 会得到空张量。
    在 build 时从 `AllocatedDenseTensorType` 记下静态 shape，execute 里先 `Resize` 再 `Alloc`。
+
+### concat：把 AxisTensor 常量折叠掉
+
+`pd_op.concat` 的轴在这版 Paddle 里不是属性，而是 `pd_op.full` 产出的 `tensor<1xi32>`
+输入；`pd_op.full` 的 `value` 又是 **DoubleAttribute**（不是 Int32/Float）。做法：
+
+1. 抽取输入时把 `pd_op.full` 产生的 int 标量当编译期常量跳过（发射器自己读出来）；
+2. concat 发射器从操作数 1 的 producer 读 axis；
+3. 内层 `builtin.combine`（concat 的输入列表）要在抽取时摊平——engine op 的输入只能是
+   扁平的 `Vector<DenseTensor>`，嵌套 vector 会被 Paddle 直接拒绝
+   （`Only support Vector<DenseTensor> now, not support vector<...>`）。
+
+concat+relu 与 numpy 完全一致（0 error），融合 0.89 ms。
 
 ### pad：没有逐算子 kernel 的算子也能靠融合跑
 
@@ -786,7 +799,7 @@ axis 支持任意维（reduced 维度用显式轴列表广播，不能依赖右�
 ### 现状与下一步
 
 - 融合白名单 = 发射器支持集：add/subtract/multiply/divide/relu/gelu/softmax/layer_norm/
-  pad/matmul（含批量与摊平）。
+  pad/concat/matmul（含批量与摊平）；int 标量常量（如 concat 的 axis）在抽取阶段折叠。
   未支持算子会让整个 group 放弃融合，不会产生错误结果。
 - 下一步优先补 concat/pad/cast/slice 这类能减少断图的算子，再拿真实模型量
   "每个模型断几次图"。layer_norm 的 mean/variance 现在已按静态 shape 产出（前向可用）。目前 `test_engine.py` 的 MLP 用例已经是 6 算子/1 region，

@@ -50,6 +50,13 @@ CASES = {
     },
     # One region yielding two values (relu and gelu of the same linear).
     "multi_out": {"x": [4, 8], "y": [8, 8], "b": [8]},
+    # concat + relu: axis arrives as a constant AxisTensor; fusion-only.
+    "concat": {
+        "x": [2, 4],
+        "y": [2, 4],
+        "kind": "concat",
+        "fused_only": True,
+    },
     # pad + relu: no per-op pad kernel exists, so this case is fusion-only.
     "pad": {
         "x": [2, 3, 4],
@@ -89,6 +96,9 @@ def build_program(case):
             b2 = paddle.static.data("b2", shapes["b2"], "float32")
             hidden = relu(paddle.add(paddle.matmul(x, w1), b1))
             out = relu(paddle.add(paddle.matmul(hidden, w2), b2))
+        elif shapes.get("kind") == "concat":
+            y = paddle.static.data("y", shapes["y"], "float32")
+            out = relu(paddle.concat([x, y], axis=1))
         elif shapes.get("kind") == "pad":
             out = paddle.nn.functional.pad(
                 x,
@@ -138,6 +148,9 @@ def make_feed(case, rng):
 
 def expected_output(case, feed):
     kind = CASES[case].get("kind")
+    if kind == "concat":
+        merged = np.concatenate([feed["x"], feed["y"]], axis=1)
+        return [np.maximum(merged, 0)]
     if kind == "pad":
         padded = np.pad(
             feed["x"],

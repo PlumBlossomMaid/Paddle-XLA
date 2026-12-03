@@ -55,7 +55,7 @@ bool IsSupportedName(const std::string &name) {
          name == "pd_op.subtract" || name == "pd_op.relu" ||
          name == "pd_op.matmul" || name == "pd_op.softmax" ||
          name == "pd_op.gelu" || name == "pd_op.layer_norm" ||
-         name == "pd_op.pad";
+         name == "pd_op.pad" || name == "pd_op.concat";
 }
 
 class TpuOpMarkerPass : public pir::Pass {

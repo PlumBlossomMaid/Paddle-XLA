@@ -23,6 +23,8 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdlib>
+#include <iostream>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -283,6 +285,10 @@ inline bool AttrFloat(pir::Operation* op, const char* name, double def,
     *out = value.data();
     return true;
   }
+  if (auto value = attr.dyn_cast<pir::DoubleAttribute>()) {
+    *out = value.data();
+    return true;
+  }
   return false;
 }
 
@@ -306,6 +312,56 @@ inline bool AttrIntArray(pir::Operation* op, const char* name,
     }
   }
   return true;
+}
+
+inline int64_t Product(const std::vector<int64_t>& dims);
+
+// Reads a compile-time scalar from a `pd_op.full` producer.
+inline bool ConstantScalarValue(pir::Value value, double* out) {
+  if (!value || !value.defining_op()) {
+    return false;
+  }
+  pir::Operation* producer = value.defining_op();
+  if (producer->name() != "pd_op.full" || !producer->HasAttribute("value")) {
+    return false;
+  }
+  auto attr = producer->attribute("value");
+  if (auto f = attr.dyn_cast<pir::FloatAttribute>()) {
+    *out = f.data();
+    return true;
+  }
+  if (auto d = attr.dyn_cast<pir::DoubleAttribute>()) {
+    *out = d.data();
+    return true;
+  }
+  if (auto i = attr.dyn_cast<pir::Int32Attribute>()) {
+    *out = static_cast<double>(i.data());
+    return true;
+  }
+  if (auto i = attr.dyn_cast<pir::Int64Attribute>()) {
+    *out = static_cast<double>(i.data());
+    return true;
+  }
+  return false;
+}
+
+// Integer scalars produced by pd_op.full are compile-time metadata (concat's
+// axis tensor, for example): folding them keeps them out of the program args.
+inline bool IsIntScalarConstant(pir::Value value) {
+  if (!value || !value.type()) {
+    return false;
+  }
+  double ignored = 0.0;
+  if (!ConstantScalarValue(value, &ignored)) {
+    return false;
+  }
+  auto dense = value.type().dyn_cast<pir::DenseTensorType>();
+  if (!dense || Product(DimsOf(dense)) != 1) {
+    return false;
+  }
+  const phi::DataType dtype =
+      paddle::dialect::TransToPhiDataType(dense.dtype());
+  return dtype == phi::DataType::INT32 || dtype == phi::DataType::INT64;
 }
 
 inline int64_t Product(const std::vector<int64_t>& dims) {
@@ -595,6 +651,78 @@ inline bool EmitOp(Emitter* e, pir::Operation* op, std::string* error) {
     e->body += "    " + out_name + " = stablehlo.maximum " +
                BroadcastTo(e, x, dims, out_dims) + ", " + zero + " : " + type +
                "\n";
+    finish(out_name);
+    return true;
+  }
+
+  if (name == "pd_op.concat") {
+    int64_t axis = 0;
+    if (op->HasAttribute("axis")) {
+      if (!AttrInt(op, "axis", 0, &axis)) {
+        *error = name + ": axis is not an integer attribute";
+        return false;
+      }
+    } else {
+      double constant = 0.0;
+      if (op->num_operands() > 1 &&
+          ConstantScalarValue(op->operand_source(1), &constant)) {
+        axis = static_cast<int64_t>(constant);
+      } else {
+        *error = name + ": axis is a runtime tensor, not a constant";
+        return false;
+      }
+    }
+    const int rank = static_cast<int>(out_dims.size());
+    if (axis < 0) {
+      axis += rank;
+    }
+    if (rank == 0 || axis < 0 || axis >= rank) {
+      *error = name + ": invalid axis";
+      return false;
+    }
+    pir::Value packed = op->operand_source(0);
+    pir::Operation *pack = packed.defining_op();
+    if (pack == nullptr) {
+      *error = name + ": concat input list has no producer";
+      return false;
+    }
+    std::vector<pir::Value> elements = pack->operands_source();
+    std::vector<std::string> parts;
+    std::string operand_types;
+    int64_t axis_total = 0;
+    for (pir::Value element : elements) {
+      auto it = e->names.find(element);
+      std::vector<int64_t> dims;
+      std::string elem;
+      if (it == e->names.end() || !ValueInfo(element, &dims, &elem) ||
+          elem != e->elem() || dims.size() != out_dims.size()) {
+        *error = name + ": unsupported concat operand";
+        return false;
+      }
+      for (int i = 0; i < rank; ++i) {
+        if (i != axis && dims[i] != out_dims[i]) {
+          *error = name + ": operand shape mismatch on a non-concat axis";
+          return false;
+        }
+      }
+      if (!parts.empty()) {
+        operand_types += ", ";
+      }
+      parts.push_back(it->second);
+      operand_types += pxla::TensorType(dims, e->elem().c_str());
+      axis_total += dims[axis];
+    }
+    if (parts.empty() || axis_total != out_dims[axis]) {
+      *error = name + ": operand sizes do not add up on the concat axis";
+      return false;
+    }
+    std::string operands;
+    for (size_t i = 0; i < parts.size(); ++i) {
+      operands += (i == 0 ? "" : ", ") + parts[i];
+    }
+    e->body += "    " + out_name + " = stablehlo.concatenate " + operands +
+               ", dim = " + std::to_string(axis) + " : (" + operand_types +
+               ") -> " + pxla::TensorType(out_dims, e->elem().c_str()) + "\n";
     finish(out_name);
     return true;
   }
