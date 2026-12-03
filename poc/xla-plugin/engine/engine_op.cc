@@ -451,11 +451,17 @@ C_Status TpuEngineExecute(C_CustomEngineInstruction instruction) {
     PADDLE_ENFORCE_NE(
         it, value_to_tensors.end(),
         phi::errors::PreconditionNotMet("tpu-engine: input has no tensor"));
-    if (std::getenv("TPU_ENGINE_DEBUG") != nullptr) {
-      std::cerr << "[tpu-engine] execute: input " << args.size()
-                << " dims=" << it->second.front()->dims() << std::endl;
+    // A vector input reaches the kernel context as one tensor per element.
+    for (const phi::DenseTensor *tensor : it->second) {
+      PADDLE_ENFORCE_NOT_NULL(
+          tensor, phi::errors::PreconditionNotMet(
+                      "tpu-engine: input tensor is null"));
+      if (std::getenv("TPU_ENGINE_DEBUG") != nullptr) {
+        std::cerr << "[tpu-engine] execute: input " << args.size()
+                  << " dims=" << tensor->dims() << std::endl;
+      }
+      args.push_back(BufferOf(*tensor, "input"));
     }
-    args.push_back(BufferOf(*it->second.front(), "input"));
   }
 
   std::vector<phi::DenseTensor *> out_tensors;
