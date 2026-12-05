@@ -58,7 +58,8 @@ bool IsSupportedName(const std::string &name) {
          name == "pd_op.pad" || name == "pd_op.concat" ||
          name == "pd_op.slice" || name == "pd_op.reshape" ||
          name == "pd_op.squeeze" || name == "pd_op.unsqueeze" ||
-         name == "pd_op.cast";
+         name == "pd_op.cast" || name == "pd_op.split" ||
+         name == "pd_op.mean";
 }
 
 class TpuOpMarkerPass : public pir::Pass {

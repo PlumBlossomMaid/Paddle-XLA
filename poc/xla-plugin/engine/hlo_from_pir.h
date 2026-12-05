@@ -619,12 +619,178 @@ inline bool EmitLayerNorm(Emitter* e, pir::Operation* op, std::string* error) {
 }
 
 
+// pd_op.split is one op with N results: each result is a slice of the input
+// along `axis`, so the offsets come from the result shapes themselves.
+inline bool EmitSplit(Emitter* e, pir::Operation* op, std::string* error) {
+  const std::string name = op->name();
+  std::string x;
+  std::vector<int64_t> dims;
+  std::string elem;
+  pir::Value input = op->operand_source(0);
+  auto it = e->names.find(input);
+  if (it == e->names.end() || !ValueInfo(input, &dims, &elem) ||
+      elem != e->elem()) {
+    *error = name + ": operand is not an emitted value";
+    return false;
+  }
+  x = it->second;
+  int64_t axis = 0;
+  if (!AttrInt(op, "axis", 0, &axis)) {
+    *error = name + ": axis is not an integer";
+    return false;
+  }
+  const int rank = static_cast<int>(dims.size());
+  if (axis < 0) {
+    axis += rank;
+  }
+  if (rank == 0 || axis < 0 || axis >= rank) {
+    *error = name + ": invalid axis";
+    return false;
+  }
+  int64_t offset = 0;
+  for (size_t i = 0; i < op->num_results(); ++i) {
+    std::vector<int64_t> out_dims;
+    std::string out_elem;
+    if (!ValueInfo(op->result(i), &out_dims, &out_elem) ||
+        out_elem != e->elem() || out_dims.size() != dims.size()) {
+      *error = name + ": unsupported result type";
+      return false;
+    }
+    for (int d = 0; d < rank; ++d) {
+      if (d != axis && out_dims[d] != dims[d]) {
+        *error = name + ": result shape mismatch on a kept axis";
+        return false;
+      }
+    }
+    std::string ranges;
+    for (int d = 0; d < rank; ++d) {
+      if (d != 0) {
+        ranges += ", ";
+      }
+      const int64_t begin = d == axis ? offset : 0;
+      const int64_t end = d == axis ? offset + out_dims[d] : dims[d];
+      ranges += std::to_string(begin) + ":" + std::to_string(end) + ":1";
+    }
+    const std::string out = e->New();
+    e->body += "    " + out + " = stablehlo.slice " + x + " [" + ranges +
+               "] : (" + pxla::TensorType(dims, e->elem().c_str()) +
+               ") -> " + pxla::TensorType(out_dims, e->elem().c_str()) + "\n";
+    e->names[op->result(i)] = out;
+    offset += out_dims[axis];
+  }
+  if (offset != dims[axis]) {
+    *error = name + ": results do not add up to the input extent";
+    return false;
+  }
+  return true;
+}
+
+// pd_op.mean reduces over `axis` (all axes when the attribute is empty) and
+// optionally keeps the reduced dimensions.
+inline bool EmitMean(Emitter* e, pir::Operation* op, std::string* error) {
+  const std::string name = op->name();
+  std::string x;
+  std::vector<int64_t> dims;
+  std::string elem;
+  pir::Value input = op->operand_source(0);
+  std::vector<int64_t> out_dims;
+  if (op->num_results() != 1 || !ValueInfo(op->result(0), &out_dims, &elem) ||
+      elem != e->elem()) {
+    *error = name + ": unsupported result type";
+    return false;
+  }
+  auto it = e->names.find(input);
+  if (it == e->names.end() || !ValueInfo(input, &dims, &elem) ||
+      elem != e->elem()) {
+    *error = name + ": operand is not an emitted value";
+    return false;
+  }
+  // The axes arrive as a tensor operand (full_int_array), not an attribute;
+  // older versions also carry an `axis` attribute, so accept both.
+  std::vector<int64_t> axes;
+  if (op->num_operands() > 1) {
+    if (!ConstantIntVector(op->operand_source(1), &axes)) {
+      *error = name + ": axis tensor is not a compile-time constant";
+      return false;
+    }
+  } else if (op->HasAttribute("axis") && !AttrIntArray(op, "axis", &axes)) {
+    *error = name + ": axis is not an integer array attribute";
+    return false;
+  }
+  const int rank = static_cast<int>(dims.size());
+  if (axes.empty()) {
+    for (int i = 0; i < rank; ++i) {
+      axes.push_back(i);
+    }
+  }
+  for (int64_t& axis : axes) {
+    if (axis < 0) {
+      axis += rank;
+    }
+    if (axis < 0 || axis >= rank) {
+      *error = name + ": invalid axis";
+      return false;
+    }
+  }
+  std::sort(axes.begin(), axes.end());
+  axes.erase(std::unique(axes.begin(), axes.end()), axes.end());
+
+  int64_t count = 1;
+  for (int64_t axis : axes) {
+    count *= dims[axis];
+  }
+  if (count <= 0) {
+    *error = name + ": empty reduction";
+    return false;
+  }
+  std::string value = it->second;
+  std::vector<int64_t> current = dims;
+  for (size_t i = axes.size(); i > 0; --i) {
+    const int axis = static_cast<int>(axes[i - 1]);
+    std::vector<int64_t> reduced;
+    value = EmitReduceAxis(e, "add", "0.0", value, current, axis, &reduced);
+    current = reduced;
+  }
+  if (current.size() > out_dims.size() || current != out_dims) {
+    if (Product(current) != Product(out_dims)) {
+      *error = name + ": result shape does not match the reduction";
+      return false;
+    }
+    const std::string reshaped = e->New();
+    e->body += "    " + reshaped + " = stablehlo.reshape " + value + " : (" +
+               pxla::TensorType(current, e->elem().c_str()) + ") -> " +
+               pxla::TensorType(out_dims, e->elem().c_str()) + "\n";
+    value = reshaped;
+  }
+  std::ostringstream count_text;
+  count_text.precision(9);
+  count_text << static_cast<double>(count) << ".0";
+  const std::string divisor = e->New();
+  e->body += "    " + divisor + " = stablehlo.constant dense<" +
+             count_text.str() + "> : tensor<" + e->elem() + ">\n";
+  const std::string scale = e->New();
+  e->body += "    " + scale + " = stablehlo.broadcast_in_dim " + divisor +
+             ", dims = [] : (tensor<" + e->elem() + ">) -> " +
+             pxla::TensorType(out_dims, e->elem().c_str()) + "\n";
+  const std::string out = e->New();
+  e->body += "    " + out + " = stablehlo.divide " + value + ", " + scale +
+             " : " + pxla::TensorType(out_dims, e->elem().c_str()) + "\n";
+  e->names[op->result(0)] = out;
+  return true;
+}
+
 // Emits one op; returns false with a message the caller can log before it
 // falls back to per-op kernels.
 inline bool EmitOp(Emitter* e, pir::Operation* op, std::string* error) {
   const std::string name = op->name();
   if (name == "pd_op.layer_norm") {
     return EmitLayerNorm(e, op, error);
+  }
+  if (name == "pd_op.split") {
+    return EmitSplit(e, op, error);
+  }
+  if (name == "pd_op.mean") {
+    return EmitMean(e, op, error);
   }
   const size_t num_results = op->num_results();
   if (num_results != 1) {

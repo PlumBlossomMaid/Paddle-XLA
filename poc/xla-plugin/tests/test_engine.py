@@ -96,6 +96,16 @@ CASES = {
     # (see devlog 2026-12-05). Enable once the lowered output type follows the
     # region result type.
     # "cast_out": {...}
+    # split + relu: one op with three results feeding an elementwise add.
+    "split": {"x": [2, 6], "kind": "split", "fused_only": True},
+    # mean over the last axis, then relu.
+    "mean": {"x": [2, 4, 6], "kind": "mean", "fused_only": True},
+    # mean with keepdim, so the reduced axis comes back via a reshape.
+    "mean_keepdim": {
+        "x": [2, 4, 6],
+        "kind": "mean_keepdim",
+        "fused_only": True,
+    },
     # Two linear+relu layers: one region of six ops, five graph inputs.
     "mlp2": {
         "x": [8, 16],
@@ -132,6 +142,13 @@ def build_program(case):
         elif shapes.get("kind") == "concat":
             y = paddle.static.data("y", shapes["y"], "float32")
             out = relu(paddle.concat([x, y], axis=1))
+        elif shapes.get("kind") == "split":
+            q, _k, v = paddle.split(x, 3, axis=-1)
+            out = relu(paddle.add(q, v))
+        elif shapes.get("kind") == "mean":
+            out = relu(paddle.mean(x, axis=-1))
+        elif shapes.get("kind") == "mean_keepdim":
+            out = relu(paddle.mean(x, axis=[1], keepdim=True))
         elif shapes.get("kind") == "cast_in":
             out = relu(paddle.cast(x, "float32"))
         elif shapes.get("kind") == "cast_out":
@@ -220,6 +237,13 @@ def expected_output(case, feed):
         for axis in sorted(CASES[case].get("decrease_axis", []), reverse=True):
             picked = np.squeeze(picked, axis=axis)
         return [np.maximum(picked, 0)]
+    if kind == "split":
+        parts = np.split(feed["x"], 3, axis=-1)
+        return [np.maximum(parts[0] + parts[2], 0)]
+    if kind == "mean":
+        return [np.maximum(feed["x"].mean(axis=-1), 0)]
+    if kind == "mean_keepdim":
+        return [np.maximum(feed["x"].mean(axis=1, keepdims=True), 0)]
     if kind == "cast_in":
         return [np.maximum(feed["x"], 0).astype("float32")]
     if kind == "cast_out":

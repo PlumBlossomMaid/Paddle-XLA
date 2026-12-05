@@ -925,3 +925,18 @@ engine 输出 value 的类型。
 发现 Paddle 的 C++ 侧日志在 `subprocess` 管道里会丢（能抓到部分 `marked`，
 抓不到 `grouping`），结果就是"0 个区域"的假数据，已删除，避免误导。
 要做成工具的话得让插件把 pass 统计写到文件或通过 ctypes 读回来。
+
+## 2026-12-05　发射器补 split 与 mean（断图的两处主要来源）
+
+按断图实测的结论，两个最常切断链路的算子进了发射器：
+
+- **`pd_op.split`**：一个 op 多个 result，按轴切片即可。输出形状自己就给出了每段的
+  长度，累加得到 offset，最后校验总和等于输入该轴的长度。这个算子必须走
+  `num_results > 1` 的特例分支，跟 layer_norm 一样在通用检查之前处理。
+- **`pd_op.mean`**：轴**不是属性**，而是第二个操作数（`full_int_array` 产的
+  `tensor<1xi64>`，`keepdim` 才是属性）。先沿各轴依次 reduce sum（降序，避免轴号
+  位移），再除以元素个数；`keepdim=true` 时用 reshape 把被 reduce 掉的轴补回 1。
+
+验证：`tests/test_engine.py` 增至 16 例，新增 `split`（三段切分后相加）、`mean`
+（最后一轴）、`mean_keepdim`（axis=[1] + keepdim，走 reshape 分支），误差 1.5e-08 /
+3.0e-08 / 0，其余用例不变，全套 PASS。
