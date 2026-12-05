@@ -874,3 +874,29 @@ f32 var——**静默堆越界**，直到 fetch 才以 `dst_size must be >= 256`
 该看 `pd_op_to_kernel_pass` 对 custom engine region 内 value 的类型分配（而不是
 `custom_engine_instruction`），并考虑在 lower 之后按 group result 的类型**回写**
 engine 输出 value 的类型。
+
+### 试着让"翻译失败"真的退回逐算子（未成功，已回滚）
+
+先说结论：`BuildHloForGroup` 失败时 `return false` 并不能优雅兜底——group 会留在程序里，
+下游 `pd_op_to_kernel_pass` 直接崩在
+`builtin.group kernel output args (0) defs should equal op outputs (1)`。
+复现：`concat` 的 axis 传一个 `pd_op.data`（运行期张量），发射器报
+`group output is not a static dense tensor`，然后程序建不起来。
+
+尝试在 pattern 里**反解 group**（模仿 `ReplaceWithGroupOp` 的逆操作：把 body 的 op
+搬回 group 前面、用 `cf.yield` 的 operands 替换 group 的 results、再 `EraseOp`）。
+两个坑，都没跨过去：
+
+1. `terminator->operands_source()` 返回的是**按值返回的 range**，
+   `std::vector<T>(r.begin(), r.end())` 里两个迭代器来自不同临时对象 → UB，
+   打印出来的 yields 数量是 1121583 这种垃圾值。必须先 `auto r = ...` 绑定。
+2. 绑定后不再出垃圾值，但 `MoveTo` 搬完再 `ReplaceOp`/`EraseOp` 会 **SIGSEGV**；
+   改成"先收集 inner ops 到 vector 再搬"（避免边遍历边改 block）仍然留下 group，
+   说明替换没有生效。怀疑与 group 的 result 是 `pir::VectorType`（对应
+   `pir::CombineOp` 打包的 yield）有关，`ReplaceOp` 需要同时处理 vector 的拆包。
+
+回滚了这部分，`return false` 保持原样。下次换思路：与其"事后反解"，不如
+**事后不建**——在 extract pass 之前先做一次可翻译性预检（或让 marker 只标记
+发射器确实支持、且 shape/属性/操作数形态都满足的 op）。另一个可选方向是
+`pir::GroupOp` 是否自带 inline/ungroup 工具（`sub_graph_detector.h` 里只有
+`ReplaceWithGroupOp`/`MoveUpstreamOpBeforeGroup`，没有逆操作）。
