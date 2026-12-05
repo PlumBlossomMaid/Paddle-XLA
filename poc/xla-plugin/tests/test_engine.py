@@ -92,8 +92,9 @@ CASES = {
         "x_dtype": "int64",
     },
     # NOTE: matmul+add -> cast to f64 fuses and emits correct StableHLO, but
-    # the fetch copy still asks for f32-sized bytes (see devlog 2026-12-05),
-    # so the case stays out of the suite until the host-side dtype is fixed.
+    # the lowered var is still f32, so execute refuses it with a size guard
+    # (see devlog 2026-12-05). Enable once the lowered output type follows the
+    # region result type.
     # "cast_out": {...}
     # Two linear+relu layers: one region of six ops, five graph inputs.
     "mlp2": {

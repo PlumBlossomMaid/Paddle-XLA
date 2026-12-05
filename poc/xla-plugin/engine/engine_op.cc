@@ -190,6 +190,29 @@ C_Status RegisterTpuEngineOp() {
   return C_SUCCESS;
 }
 
+namespace {
+
+// TPU_ENGINE_DEBUG helper: element type of a value, as a phi enum integer.
+void DebugType(const char *what, pir::Type type) {
+  if (std::getenv("TPU_ENGINE_DEBUG") == nullptr) {
+    return;
+  }
+  std::string text = "?";
+  if (auto dense = type.dyn_cast<pir::DenseTensorType>()) {
+    text = std::to_string(static_cast<int>(
+        paddle::dialect::TransToPhiDataType(dense.dtype())));
+  } else if (auto alloc =
+                 type.dyn_cast<tpu_engine::AllocatedDenseTensorType>()) {
+    text = std::to_string(static_cast<int>(
+        paddle::dialect::TransToPhiDataType(alloc.dtype())));
+  } else if (type.isa<pir::VectorType>()) {
+    text = "vector";
+  }
+  std::cerr << "[tpu-engine] " << what << " phi_dtype=" << text << std::endl;
+}
+
+}  // namespace
+
 C_Status TpuEngineLower(C_CustomEngineLowerParams *lower_param) {
   pir::IrContext *ctx = reinterpret_cast<pir::IrContext *>(lower_param->ir_context);
   pir::Operation *engine_op_in =
@@ -205,6 +228,10 @@ C_Status TpuEngineLower(C_CustomEngineLowerParams *lower_param) {
           lower_param->map_value_pair);
   pir::Block *block = reinterpret_cast<pir::Block *>(lower_param->block);
   (void)kernel_key;
+  for (size_t i = 0; i < engine_op_in->num_results(); ++i) {
+    DebugType(("lower: group result " + std::to_string(i)).c_str(),
+              engine_op_in->result(i).type());
+  }
 
   // Outputs become allocated types on the TPU place.
   std::vector<pir::Type> output_types;
@@ -283,6 +310,7 @@ C_Status TpuEngineLower(C_CustomEngineLowerParams *lower_param) {
 struct TpuEngineProgram {
   std::string mlir;
   std::vector<std::vector<int64_t>> output_dims;
+  std::vector<int> output_dtypes;
 };
 
 bool PjrtTypeOf(phi::DataType dtype, PJRT_Buffer_Type *type) {
@@ -395,6 +423,35 @@ bool OutputDims(pir::Type type, std::vector<int64_t> *dims) {
   return false;
 }
 
+int ElemBytes(phi::DataType dtype) {
+  switch (dtype) {
+    case phi::DataType::FLOAT64:
+    case phi::DataType::INT64:
+      return 8;
+    case phi::DataType::FLOAT32:
+    case phi::DataType::INT32:
+      return 4;
+    case phi::DataType::FLOAT16:
+    case phi::DataType::BFLOAT16:
+      return 2;
+    default:
+      return 0;
+  }
+}
+
+bool OutputDtype(pir::Type type, phi::DataType *dtype) {
+  if (auto dense = type.dyn_cast<pir::DenseTensorType>()) {
+    *dtype = paddle::dialect::TransToPhiDataType(dense.dtype());
+    return true;
+  }
+  if (auto alloc =
+          type.dyn_cast<paddle::dialect::AllocatedDenseTensorType>()) {
+    *dtype = paddle::dialect::TransToPhiDataType(alloc.dtype());
+    return true;
+  }
+  return false;
+}
+
 C_Status TpuEngineBuild(C_CustomEngineInstruction instruction) {
   auto *inst = reinterpret_cast<paddle::framework::CustomEngineInstruction *>(
       instruction);
@@ -421,6 +478,16 @@ C_Status TpuEngineBuild(C_CustomEngineInstruction instruction) {
                        "tpu-engine: output is not a dense tensor"));
     program->output_dims.push_back(std::move(dims));
   }
+  // Emitted element types are recorded here and checked against the actual
+  // tensors in execute, where the vars exist.
+  if (op->HasAttribute("tpu_hlo_out_dtypes")) {
+    for (pir::Attribute item : op->attribute("tpu_hlo_out_dtypes")
+                                   .dyn_cast<pir::ArrayAttribute>()
+                                   .AsVector()) {
+      program->output_dtypes.push_back(
+          item.dyn_cast<pir::Int32Attribute>().data());
+    }
+  }
   inst->SetCustomEngine(program);
   inst->SetCustomEngineDeleter(
       [](void *ptr) { delete static_cast<TpuEngineProgram *>(ptr); });
@@ -442,6 +509,10 @@ C_Status TpuEngineExecute(C_CustomEngineInstruction instruction) {
       inst->DeviceContext().GetPlace());
   const auto &input_values = inst->GetEngineInputs();
   const auto &output_values = inst->GetEngineOutputs();
+  for (size_t i = 0; i < output_values.size(); ++i) {
+    DebugType(("execute: engine output value " + std::to_string(i)).c_str(),
+              output_values[i].type());
+  }
   const auto &value_to_tensors = inst->GetEngineValueToTensors();
 
   std::vector<PJRT_Buffer *> args;
@@ -458,7 +529,8 @@ C_Status TpuEngineExecute(C_CustomEngineInstruction instruction) {
                       "tpu-engine: input tensor is null"));
       if (std::getenv("TPU_ENGINE_DEBUG") != nullptr) {
         std::cerr << "[tpu-engine] execute: input " << args.size()
-                  << " dims=" << tensor->dims() << std::endl;
+                  << " dims=" << tensor->dims()
+                  << " dtype=" << tensor->dtype() << std::endl;
       }
       args.push_back(BufferOf(*tensor, "input"));
     }
@@ -479,7 +551,8 @@ C_Status TpuEngineExecute(C_CustomEngineInstruction instruction) {
     dev_ctx->Alloc(tensor, tensor->dtype());
     if (std::getenv("TPU_ENGINE_DEBUG") != nullptr) {
       std::cerr << "[tpu-engine] execute: output " << out_tensors.size()
-                << " dims=" << tensor->dims() << " data=" << tensor->data()
+                << " dims=" << tensor->dims()
+                << " dtype=" << tensor->dtype() << " data=" << tensor->data()
                 << std::endl;
     }
     out_tensors.push_back(tensor);
@@ -493,6 +566,23 @@ C_Status TpuEngineExecute(C_CustomEngineInstruction instruction) {
                         "tpu-engine: expected %zu results, got %zu",
                         out_tensors.size(), results.size()));
   for (size_t i = 0; i < results.size(); ++i) {
+    // Refuse to write a wider element type into the var the region was
+    // lowered to; that would overrun the allocation instead of failing.
+    if (i < program->output_dtypes.size()) {
+      const int emitted_bytes = ElemBytes(
+          static_cast<phi::DataType>(program->output_dtypes[i]));
+      const int lowered_bytes = ElemBytes(out_tensors[i]->dtype());
+      PADDLE_ENFORCE(
+          emitted_bytes == 0 || lowered_bytes == 0 ||
+              emitted_bytes <= lowered_bytes,
+          phi::errors::PreconditionNotMet(
+              "tpu-engine: fused output %d was emitted as %d bytes/elem but "
+              "runs into a %d bytes/elem var; a cast that widens the region "
+              "output type cannot be fused yet, keep it outside the group",
+              static_cast<int>(i),
+              emitted_bytes,
+              lowered_bytes));
+    }
     AdoptOutput(*out_tensors[i], results[i]);
   }
   return C_SUCCESS;
@@ -603,6 +693,19 @@ class TpuReplaceWithEngineOpPattern
     engine_op->set_attribute(
         "tpu_hlo",
         pir::StrAttribute::get(pir::IrContext::Instance(), mlir));
+    // The lowered region can disagree with the emitted text on element type
+    // (a cast at the region boundary does that today); the dtypes recorded
+    // here let build refuse the program instead of overrunning the var.
+    std::vector<pir::Attribute> hlo_dtypes;
+    for (const pir::Value &value : outputs) {
+      auto dense = value.type().dyn_cast<pir::DenseTensorType>();
+      hlo_dtypes.push_back(pir::Int32Attribute::get(
+          pir::IrContext::Instance(),
+          static_cast<int>(paddle::dialect::TransToPhiDataType(dense.dtype()))));
+    }
+    engine_op->set_attribute(
+        "tpu_hlo_out_dtypes",
+        pir::ArrayAttribute::get(pir::IrContext::Instance(), hlo_dtypes));
     if (std::getenv("TPU_ENGINE_DEBUG") != nullptr) {
       std::cout << "[tpu-engine] emitted HLO:\n" << mlir << std::endl;
     }

@@ -850,3 +850,27 @@ op 属性），模型里的"降维切片"表现为 `slice` + `squeeze` 两个 op
 engine 输出 var 的 dtype 仍按工作 elem（f32）分配，没跟着 group result（f64）走。
 下一步应查 `custom_engine_instruction` 里输出 var 的注册路径（GetEngineOutputs
 对 region 内 value 的映射），而不是发射器。该用例暂时留在测试套件外。
+
+### 后续：给"宽窄不一致"加一道显式守卫
+
+实测把 `f32 区域 -> f64 输出` 的 var 打出来：`graph_engine_build` 之后，
+engine 输出 value 的类型是 f64，但 `execute` 拿到的 DenseTensor 还是 **f32**
+（`phi_dtype` 与 HLO 的 f64 不一致）。于是 256 字节的 f64 结果被写进 128 字节的
+f32 var——**静默堆越界**，直到 fetch 才以 `dst_size must be >= 256` 暴露。
+
+反过来 `f32 区域 -> f16 输出` 是"var 偏大"：HLO 只写前一半字节，结果仍然正确。
+所以判据不是"类型相等"，而是"发射的元素宽度不能超过 var 的元素宽度"：
+
+- 发射时把每个输出的 dtype 记到 engine op 的 `tpu_hlo_out_dtypes` 属性上；
+- `graph_engine_build` 转存进 program；
+- `graph_engine_execute` 在 Adopt 之前比较 `ElemBytes(emitted) > ElemBytes(var)`
+  就抛错，错误信息直接说明"加宽输出类型的 cast 暂不能融合，把它留在组外"。
+
+这样 f64 那条从"堆越界 + `dst_size` 报错"变成一句可读的 `PreconditionNotMet`；
+13 个用例与 `test_ops`/`test_mlp` 仍全绿（说明 f32 路径没有误伤）。
+
+仍未解决的是根因：`ProcessBlock` 把 region 里 `cast` 的输出类型按输入类型重算了，
+`GetEngineOutputs()` 拿到的 var 因此是工作 elem 而不是 cast 的目标 elem。下一步
+该看 `pd_op_to_kernel_pass` 对 custom engine region 内 value 的类型分配（而不是
+`custom_engine_instruction`），并考虑在 lower 之后按 group result 的类型**回写**
+engine 输出 value 的类型。
