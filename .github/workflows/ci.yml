@@ -54,11 +54,9 @@ jobs:
         with:
           name: libpaddle-custom-tpu
           path: poc/xla-plugin/libpaddle-custom-tpu.so
-      # The algorithm tests need a TPU, so they skip themselves when the
-      # device count is 0; running them here still catches import and API
-      # breakage (bad flags, renamed helpers) before a TPU session.
-      - name: pytest (skips without a device)
-        run: |
-          pip install -q pytest numpy
-          cd poc/xla-plugin
-          CUSTOM_DEVICE_ROOT=$PWD python -m pytest tests -q
+
+  # Deliberately no pytest job: this runner has no TPU, so the suites would all
+  # skip and prove nothing. The device suites are the local CI:
+  #     bash scripts/ci.sh
+  # which runs flake8, the emitter unit test, the plugin build and pytest on a
+  # real TPU host.

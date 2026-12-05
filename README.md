@@ -153,6 +153,10 @@ CUSTOM_DEVICE_ROOT=$(pwd) python load_check.py
 
 ~~~bash
 bash poc/xla-plugin/build.sh
+# 本地 CI：flake8 + HLO 单测 + 编译插件 + pytest（需要 TPU）
+bash scripts/ci.sh
+
+# 只跑测试（插件已编译好时）
 cd poc/xla-plugin && CUSTOM_DEVICE_ROOT=$(pwd) python3 -m pytest tests -q
 # 期望输出 RESULT: PASS
 ~~~

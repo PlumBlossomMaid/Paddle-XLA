@@ -969,3 +969,16 @@ CI 的 `build-plugin` 作业多了一步 `pytest tests -q`：没有 TPU 时 `num
 `paddle.disable_static()` 兜底。
 
 `scripts/setup_colab.sh`、`build.sh` 的提示、README 的运行方式都改成 `pytest tests -q`。
+
+## 2026-12-05　CI 分工：远端只做免 TPU 检查，TPU 检查本地跑
+
+GitHub runner 没有 TPU，之前加的 `pytest` 步骤只会得到 `46 skipped`——看起来在测，
+其实什么都没测。按"没有 TPU 就别假装有"的原则改成两段：
+
+- **远端**（`.github/workflows/ci.yml`）：flake8、StableHLO emitter 单测、用 CPU
+  paddle 头文件编译插件。全部不需要设备，跑一次约 80 秒。
+- **本地**（`scripts/ci.sh`，新增）：flake8 → HLO 单测 → 编译插件 → `pytest tests -q`，
+  一条命令跑完；`--no-build` 复用已有 `.so`。所有需要设备的断言都在这里。
+
+实测：`bash scripts/ci.sh --no-build` 在本容器 `46 passed, 1 skipped`，约 10 秒
+（含 flake8 与 g++ 单测）；远端三个作业全绿。
