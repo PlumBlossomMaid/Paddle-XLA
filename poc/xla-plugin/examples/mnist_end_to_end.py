@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""MNIST on TPU, end to end: per-op kernels vs one fused static graph.
+"""MNIST on TPU, end to end, written the modern way: nn.Layer + to_static.
 
-The hello-world for this backend, built so both execution paths are measured
-on the *same* program and the *same* weights:
+No `paddle.static.Executor` and no hand-written static program. The model is a
+regular `nn.Layer`; `paddle.jit.to_static(..., full_graph=True)` turns it into a
+PIR program (SOT) that both the training loop and the TPU inference use.
 
-  1. train a 784-128-10 MLP on the CPU backend (Paddle, dygraph),
-  2. build one static program (matmul -> add -> relu -> matmul -> add -> softmax),
-  3. run it with the custom engine passes off: six per-op kernels,
+  1. train a 784-128-10 MLP on the CPU backend through the to_static program,
+  2. rebuild the same layer on the TPU and wrap it with to_static again,
+  3. run the test set with the custom engine passes off: six per-op kernels,
   4. run it with the passes on: the whole graph as one StableHLO module,
-  5. compare logits, accuracy and steady-state latency.
+  5. compare probabilities, accuracy and steady-state latency.
 
 Usage (Colab TPU runtime):
     CUSTOM_DEVICE_ROOT=$PWD python3 examples/mnist_end_to_end.py
@@ -37,6 +38,28 @@ PASSES = ",".join(
 MNIST_DIR = os.environ.get("MNIST_DIR", "/content/sample_data")
 
 
+class MnistMLP(paddle.nn.Layer):
+    def __init__(self):
+        super().__init__()
+        self.fc1 = paddle.nn.Linear(784, HIDDEN)
+        self.fc2 = paddle.nn.Linear(HIDDEN, 10)
+
+    def forward(self, x):
+        # logits, not probabilities: CrossEntropyLoss expects logits.
+        return self.fc2(paddle.nn.functional.relu(self.fc1(x)))
+
+
+class WithSoftmax(paddle.nn.Layer):
+    """Inference wrapper: the softmax is part of the program that gets fused."""
+
+    def __init__(self, model):
+        super().__init__()
+        self.model = model
+
+    def forward(self, x):
+        return paddle.nn.functional.softmax(self.model(x), axis=-1)
+
+
 def load_csv(path):
     if not os.path.exists(path):
         raise SystemExit(
@@ -48,15 +71,23 @@ def load_csv(path):
     return raw[:, 1:] / 255.0, raw[:, 0].astype("int64")
 
 
+def to_static(model, batch):
+    """full_graph=True is what makes this a static program: without it
+    to_static keeps a dygraph fallback and the engine passes never run."""
+    return paddle.jit.to_static(
+        model,
+        full_graph=True,
+        input_spec=[paddle.static.InputSpec([batch, 784], "float32")],
+    )
+
+
 def train_cpu(images, labels, epochs=3, batch=128):
     paddle.set_device("cpu")
+    paddle.disable_static()
     paddle.seed(0)
-    net = paddle.nn.Sequential(
-        paddle.nn.Linear(images.shape[1], HIDDEN),
-        paddle.nn.ReLU(),
-        paddle.nn.Linear(HIDDEN, 10),
-    )
-    optimizer = paddle.optimizer.Adam(1e-3, parameters=net.parameters())
+
+    model = to_static(MnistMLP(), batch)
+    optimizer = paddle.optimizer.Adam(1e-3, parameters=model.parameters())
     loss_fn = paddle.nn.CrossEntropyLoss()
     x = paddle.to_tensor(images)
     y = paddle.to_tensor(labels)
@@ -65,67 +96,39 @@ def train_cpu(images, labels, epochs=3, batch=128):
         total = 0.0
         for start in range(0, len(images), batch):
             idx = perm[start : start + batch]
-            loss = loss_fn(net(x[idx]), y[idx])
+            loss = loss_fn(model(x[idx]), y[idx])
             loss.backward()
             optimizer.step()
             optimizer.clear_grad()
             total += float(loss) * len(idx)
-        print(f"  cpu epoch {epoch + 1}: loss {total / len(images):.4f}")
-    return [p.numpy().astype("float32") for p in net.parameters()]
+        print(f"  cpu epoch {epoch + 1} (to_static): loss {total / len(images):.4f}")
+    return model
 
 
-def build_program(batch):
-    """One static program; weights are feed targets so both paths get the same
-    inputs (the upload cost is therefore part of both measurements)."""
-    main = paddle.static.Program()
-    startup = paddle.static.Program()
-    relu = paddle.nn.functional.relu
-    with paddle.static.program_guard(main, startup):
-        x = paddle.static.data("x", [batch, 784], "float32")
-        w1 = paddle.static.data("w1", [784, HIDDEN], "float32")
-        b1 = paddle.static.data("b1", [HIDDEN], "float32")
-        w2 = paddle.static.data("w2", [HIDDEN, 10], "float32")
-        b2 = paddle.static.data("b2", [10], "float32")
-        hidden = relu(paddle.add(paddle.matmul(x, w1), b1))
-        logits = paddle.add(paddle.matmul(hidden, w2), b2)
-        probs = paddle.nn.functional.softmax(logits, axis=-1)
-    return main, startup, probs
+def tpu_model(trained):
+    """Move the trained weights to the TPU and wrap the layer for inference."""
+    state = {name: value.clone() for name, value in trained.state_dict().items()}
+    paddle.set_device("tpu")
+    model = MnistMLP()
+    model.set_state_dict(state)
+    return to_static(WithSoftmax(model), BATCH)
 
 
-def run_path(weights, images, fused):
-    """Run the whole test set through one static program with the passes off
-    (per-op kernels) or on (one fused graph). Returns everything the timing
-    step needs."""
-    paddle.set_flags({"FLAGS_enable_custom_engine": PASSES if fused else ""})
-    paddle.enable_static()
-    main, startup, probs = build_program(BATCH)
-    exe = paddle.static.Executor(paddle.CustomPlace("tpu", 0))
-    exe.run(startup)
-    w1, b1, w2, b2 = weights
-
-    def feed_of(start, count=BATCH):
-        return {
-            "x": images[start : start + count],
-            "w1": w1,
-            "b1": b1,
-            "w2": w2,
-            "b2": b2,
-        }
-
+def predict(model, images):
     chunks = []
     for start in range(0, len(images), BATCH):
-        count = min(BATCH, len(images) - start)
-        out = exe.run(main, feed=feed_of(start, count), fetch_list=[probs])
-        chunks.append(np.asarray(out[0]))
-    return np.concatenate(chunks, axis=0), exe, main, probs, feed_of
+        batch = images[start : start + BATCH]
+        chunks.append(model(paddle.to_tensor(batch)).numpy())
+    return np.concatenate(chunks, axis=0)
 
 
-def time_path(exe, main, probs, images, feed_of, warmup=3, iterations=20):
+def time_model(model, images, warmup=3, iterations=20):
+    x = paddle.to_tensor(images[:BATCH])
     for _ in range(warmup):
-        exe.run(main, feed=feed_of(0), fetch_list=[probs])
+        model(x)
     start = time.perf_counter()
     for _ in range(iterations):
-        exe.run(main, feed=feed_of(0), fetch_list=[probs])
+        model(x)
     return (time.perf_counter() - start) / iterations * 1e3
 
 
@@ -142,17 +145,21 @@ def main():
     test_x, test_y = load_csv(os.path.join(MNIST_DIR, "mnist_test.csv"))
     print(f"mnist: train {train_x.shape}, test {test_x.shape}")
 
-    print("training on cpu ...")
-    weights = train_cpu(train_x, train_y)
+    print("training on cpu through the to_static program ...")
+    trained = train_cpu(train_x, train_y)
 
-    per_op_probs, exe, main_prog, probs, feed_of = run_path(weights, test_x, fused=False)
+    results = {}
+    for name, fused in (("per-op", False), ("fused", True)):
+        paddle.set_flags({"FLAGS_enable_custom_engine": PASSES if fused else ""})
+        model = tpu_model(trained)
+        probs = predict(model, test_x)
+        ms = time_model(model, test_x)
+        results[name] = (probs, ms)
+
+    (per_op_probs, per_op_ms) = results["per-op"]
+    (fused_probs, fused_ms) = results["fused"]
     per_op_acc = float((per_op_probs.argmax(1) == test_y).mean())
-    per_op_ms = time_path(exe, main_prog, probs, test_x, feed_of)
-
-    fused_probs, exe, main_prog, probs, feed_of = run_path(weights, test_x, fused=True)
     fused_acc = float((fused_probs.argmax(1) == test_y).mean())
-    fused_ms = time_path(exe, main_prog, probs, test_x, feed_of)
-
     diff = float(np.max(np.abs(per_op_probs - fused_probs)))
     agree = float((per_op_probs.argmax(1) == fused_probs.argmax(1)).mean())
 

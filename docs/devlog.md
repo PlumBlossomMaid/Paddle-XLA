@@ -1060,3 +1060,23 @@ region）。权重作为 feed 传入，两条路径的上传成本一致。
 
 一个坑：训练走 dygraph，之后建静态图前必须 `paddle.enable_static()`，否则
 `paddle.static.data` 直接报"In PaddlePaddle 2.x, we turn on dynamic graph mode by default"。
+
+## 2026-12-05　Hello world 改成 nn.Layer + to_static
+
+显式 `paddle.static.Executor` + 手搓 Program 的写法太老，示例改成：`nn.Layer` 组网 →
+`paddle.jit.to_static(..., full_graph=True)`（SOT 出 PIR 程序）→ CPU 上用同一张图训练
+（Adam/backward 直接作用于 to_static 返回的层）→ 权重搬到 TPU，再 to_static 一次做推理。
+
+三个实测事实：
+
+- **`full_graph=True` 是必需的**。默认 `full_graph=False` 时 to_static 保留 dygraph 回退，
+  `tpu_op_marker_pass` 一个算子都标不到（`marked 0 op(s)`），融合不会发生。
+- **`forward` 返回 logits**。第一版把 softmax 放进 forward，又拿概率喂
+  `CrossEntropyLoss`，3 个 epoch 只降到 loss 1.54 / acc 0.9302；改成 logits + 推理侧
+  套 `WithSoftmax` 后回到 loss 0.1998 / acc 0.9448。
+- **to_static 训练与 dygraph 训练逐位一致**：小网络上 20 步的 loss 轨迹与权重最大变化
+  完全相同（0.17481085658073425）。
+
+融合仍然是 6 算子一个 region（matmul/add/relu/matmul/add/softmax，5 输入）。
+参数作为 persistable 常驻设备后不再每次上传，1000 张从 3.227 ms 降到 1.535 ms（逐算子）
+/ 0.553 ms（融合），**2.77x**；两条路径概率完全相同、预测一致率 1.000000。

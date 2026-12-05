@@ -161,9 +161,11 @@ cd poc/xla-plugin && CUSTOM_DEVICE_ROOT=$(pwd) python3 -m pytest tests -q
 # 期望输出 RESULT: PASS
 ~~~
 
-## Hello world：MNIST，逐算子 vs 全图融合
+## Hello world：MNIST，nn.Layer + to_static，逐算子 vs 全图融合
 
-一个脚本里把同构静态图跑两遍——一遍六个逐算子 kernel，一遍整图一张 StableHLO：
+一个脚本走完整条现代路线：`nn.Layer` 组网 → `paddle.jit.to_static(full_graph=True)`
+得到静态图（CPU 上用同一张图训练）→ 把权重搬到 TPU，同一张图再跑两遍：六个逐算子
+kernel，或整图一张 StableHLO。没有 `paddle.static.Executor`，也没有手搓静态 Program。
 
 ~~~bash
 cd poc/xla-plugin
@@ -174,12 +176,16 @@ CUSTOM_DEVICE_ROOT=$(pwd) python3 examples/mnist_end_to_end.py
 
 | 路径 | 准确率 | ms/1000 张 |
 | --- | --- | --- |
-| 逐算子（6 个 kernel） | 0.9448 | 3.227 |
-| 全图融合（1 个 region） | 0.9448 | 1.566 |
+| 逐算子（6 个 kernel） | 0.9448 | 1.535 |
+| 全图融合（1 个 region） | 0.9448 | 0.553 |
 
 融合是把 `matmul → add → relu → matmul → add → softmax` 整块翻成一张 2048 字节的
 StableHLO、一次 PJRT Execute；两条路径的概率逐元素完全相同（max diff 0），
-预测一致率 1.000000，稳态 **2.06x**。脚本最后会用 ASCII 画出三张测试图与预测结果。
+预测一致率 1.000000，稳态 **2.77x**。脚本最后会用 ASCII 画出三张测试图与预测结果。
+
+两个和写法相关的点：`to_static` 必须 `full_graph=True`，否则它保留 dygraph 回退路径、
+引擎 pass 根本不会跑；`forward` 返回 logits（`CrossEntropyLoss` 要 logits），推理时再套
+一层 softmax，那一层同样会进融合区。
 
 ## 为什么不像 GPU 厂商那样 fork Paddle？
 
