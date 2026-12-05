@@ -900,3 +900,28 @@ engine 输出 value 的类型。
 发射器确实支持、且 shape/属性/操作数形态都满足的 op）。另一个可选方向是
 `pir::GroupOp` 是否自带 inline/ungroup 工具（`sub_graph_detector.h` 里只有
 `ReplaceWithGroupOp`/`MoveUpstreamOpBeforeGroup`，没有逆操作）。
+
+## 2026-12-05　断图实测（手工，一个 Transformer 层）
+
+按"先量再补"的顺序，用一个 10 算子的 Transformer 层做了手工测量
+（`TPU_ENGINE_DEBUG=1` 看 pass 日志，模型在临时脚本里搭，就没进仓库）：
+
+    输入 [2,8,16] -> matmul(wqkv) -> split -> matmul(q,k^T) -> mul(0.25)
+      -> softmax -> matmul -> matmul(wo) -> add(x) -> layer_norm -> gelu
+
+结果：`marked 8 op(s)`、`detected 3 group(s)`、最大一个 region 收了 6 个算子
+（`softmax matmul matmul add layer_norm gelu`），整条链只断 2 次左右——
+`split` 与 `mul` 一类"有 kernel 但不在发射器白名单"的算子会把链路切断。
+
+同时确认了一个更要紧的事实：CNN 风格的块（conv2d -> relu -> conv2d -> transpose
+-> mean -> softmax）跑不起来，卡在 `mean`（reduce）——**逐算子侧没有对应 kernel**，
+而它也不在发射器白名单里。也就是说"断图"的真正代价不是 dispatch，而是
+"断在哪就要求那里必须有逐算子 kernel"，否则整图建不起来。
+
+下次优先级据此调整：先补发射器的 reduce/mean 与 split（两者都在常见算子里，
+且发射器里都已经有 `EmitReduceAxis` 的现成实现），再考虑逐算子 kernel。
+
+另：试写了一个自动统计断图的脚本（子进程 + 解析 `TPU_ENGINE_DEBUG`），
+发现 Paddle 的 C++ 侧日志在 `subprocess` 管道里会丢（能抓到部分 `marked`，
+抓不到 `grouping`），结果就是"0 个区域"的假数据，已删除，避免误导。
+要做成工具的话得让插件把 pass 统计写到文件或通过 ctypes 读回来。
