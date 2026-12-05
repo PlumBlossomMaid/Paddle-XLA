@@ -982,3 +982,47 @@ GitHub runner 没有 TPU，之前加的 `pytest` 步骤只会得到 `46 skipped`
 
 实测：`bash scripts/ci.sh --no-build` 在本容器 `46 passed, 1 skipped`，约 10 秒
 （含 flake8 与 g++ 单测）；远端三个作业全绿。
+
+## 2026-12-05　翻译失败不再留下无法降级的 group
+
+之前 `tpu_replace_with_engine_op_pass` 里翻译失败就 `return false`，把 `builtin.group`
+留在程序里；`pd_op_to_kernel_pass` 随后报
+`builtin.group kernel output args (0) defs should equal op outputs (1)` 直接崩。
+换句话说"翻译失败退回逐算子"这个 L2 语义并不成立。试过事后反解 group（两次都
+SIGSEGV），改成事前预检：
+
+- `hlo_from_pir.h`：`BuildHloForGroup(block, ...)` 拆成
+  `BuildHloForOps(ops, block, ...)`，`block` 传 `nullptr` 时不需要 `cf.yield`，
+  输出直接按 op 自己的值查名字；输入收集抽成 `CollectGroupInputs()`，
+  预检和替换 pass 共用，保证两边看到同一份参数表。
+- `tpu_passes.cc`：`tpu_sub_graph_extract_pass` 用 `pir::AnalysisOutputs(group_ops)`
+  拿到 group 边界，先跑一遍发射器，失败就不建 group。
+
+回归用例 `concat_dynamic_axis`：axis 是运行期 `pd_op.data`，concat 输出形状动态，
+预检报 `group output is not a static dense tensor`，两个算子保持逐算子并正确执行
+（`48 passed`）。
+
+## 2026-12-05　加宽 cast 不进融合区 + 逐算子 cast 内核
+
+`matmul+add → cast(f64)` 的 HLO 一直是对的（`return tensor<16x8xf64>`），但
+`graph_engine_execute` 拿到的 var 是 f32，`PJRT_Buffer_ToHostBuffer` 报
+`dst_size must be >= 256, got 128`。查证过程：
+
+- 在 lower 里 `ProcessBlock` 之后把 region 末尾 yield 的值 `set_type` 成引擎输出类型，
+  execute 时该 value 确实报 phi_dtype=f64，但 `phi::DenseTensor` 仍是 f32。
+- `phi::DenseTensor` 没有 `set_type`（只有 selected_rows/sparse/tensor_array 有），
+  说明 var 是在 `ProcessBlock` 内部（`AddPlaceToValue`）按输入类型建的，
+  lower 之后再改 value 已经晚了。
+
+改法不跟 `pd_op_to_kernel_pass` 抢类型，而是把这条路径拆开：
+
+- `kernels/cast_kernel.cc`：真正的逐算子 cast，`stablehlo.convert`，目标 elem 取
+  `out->dtype()`；`build.sh` 注册。
+- marker 新增 `IsWideningCast`：元素宽度变大的 cast 不标记（`ElemWidth` 比较静态类型），
+  于是 `matmul+add` 照常融合、cast 单独跑。execute 的宽度守卫保留作兜底。
+
+`cast_out` 用例重新启用并通过（numpy 与逐算子双比对），本容器 `50 passed, 1 skipped`。
+
+坑：`stablehlo.convert %x : tensor<..> -> tensor<..>` 这种"裸"写法在这里解析失败
+（`expected operation name in quotes`），必须写成 `: (tensor<..>) -> tensor<..>`，
+和 region 内发射器保持一致。
