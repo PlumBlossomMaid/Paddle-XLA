@@ -161,6 +161,26 @@ cd poc/xla-plugin && CUSTOM_DEVICE_ROOT=$(pwd) python3 -m pytest tests -q
 # 期望输出 RESULT: PASS
 ~~~
 
+## Hello world：MNIST，逐算子 vs 全图融合
+
+一个脚本里把同构静态图跑两遍——一遍六个逐算子 kernel，一遍整图一张 StableHLO：
+
+~~~bash
+cd poc/xla-plugin
+CUSTOM_DEVICE_ROOT=$(pwd) python3 examples/mnist_end_to_end.py
+~~~
+
+本容器实测（v5e-1 单芯片，20000 张训练 / 10000 张测试，784-128-10 MLP）：
+
+| 路径 | 准确率 | ms/1000 张 |
+| --- | --- | --- |
+| 逐算子（6 个 kernel） | 0.9448 | 3.227 |
+| 全图融合（1 个 region） | 0.9448 | 1.566 |
+
+融合是把 `matmul → add → relu → matmul → add → softmax` 整块翻成一张 2048 字节的
+StableHLO、一次 PJRT Execute；两条路径的概率逐元素完全相同（max diff 0），
+预测一致率 1.000000，稳态 **2.06x**。脚本最后会用 ASCII 画出三张测试图与预测结果。
+
 ## 为什么不像 GPU 厂商那样 fork Paddle？
 
 MUSA / Iluvatar / Metax 等 GPU 后端会 patch Paddle 源码，因为它们的目的是复用 Paddle 现成的 CUDA/GPU 内核生态（cudnn、cublas、phi/kernels/gpu 等）。

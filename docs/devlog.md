@@ -1047,3 +1047,16 @@ minimum(x,y))`，6 个算子、2 个输入、1 个 region，与 numpy / 逐算�
 StableHLO 没有 sigmoid，按 `1 / (1 + exp(-x))` 用 negate/exponential/add/divide 拼；
 不能复用 `EmitUnary` 的常量路径（那里没有标量常量），直接写 `stablehlo.constant dense<1.0>`。
 用例 `sigmoid`：sigmoid + relu 两个算子一个 region。本容器 `55 passed, 1 skipped`。
+
+## 2026-12-05　Hello world：MNIST 端到端，逐算子 vs 全图融合
+
+`poc/xla-plugin/examples/mnist_end_to_end.py`：CPU 训练 784-128-10 MLP（Adam，3 epoch，
+20000 张），同一张静态图跑两遍——passes 关（6 个逐算子 kernel）与 passes 开（整图一个
+region）。权重作为 feed 传入，两条路径的上传成本一致。
+
+本容器实测（v5e-1）：准确率都是 0.9448，概率逐元素完全相同（max diff 0）、预测一致率
+1.000000；1000 张耗时 3.227 ms → 1.566 ms，**2.06x**。融合区是 6 个算子 / 5 个输入 /
+2048 字节 HLO。
+
+一个坑：训练走 dygraph，之后建静态图前必须 `paddle.enable_static()`，否则
+`paddle.static.data` 直接报"In PaddlePaddle 2.x, we turn on dynamic graph mode by default"。
