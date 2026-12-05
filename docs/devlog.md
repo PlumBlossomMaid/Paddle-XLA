@@ -1034,3 +1034,10 @@ SIGSEGV），改成事前预检：
 marker 白名单同步。新增 `elementwise` 用例：`maximum(exp(x)+sqrt(abs(y)),
 minimum(x,y))`，6 个算子、2 个输入、1 个 region，与 numpy / 逐算子一致。
 本容器 `52 passed, 1 skipped`。
+
+## 2026-12-05　expand（广播）发射器
+
+`pd_op.expand` 的目标形状是 int 常量操作数，infermeta 已算进 out_dims，所以只需校验
+"新形状是输入的右对齐广播"（秩不能变大、每个非 1 维必须相等），然后复用 `BroadcastTo`
+（它会左侧补 1）。用例 `expand`：`[1,6] -> [4,6]` 再 relu，融合区 2 算子；expand 没有
+逐算子 kernel，因此只与 numpy 比对。本容器 `53 passed, 1 skipped`。

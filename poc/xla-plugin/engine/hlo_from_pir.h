@@ -953,6 +953,30 @@ inline bool EmitOp(Emitter* e, pir::Operation* op, std::string* error) {
     }
   }
 
+  // expand only adds broadcast dims (new leading axes and/or 1 -> N); the
+  // target shape is an int constant operand, already reflected in out_dims.
+  if (name == "pd_op.expand") {
+    std::string x;
+    std::vector<int64_t> dims;
+    if (!operand(0, &x, &dims)) {
+      *error = name + ": operand is not an emitted value";
+      return false;
+    }
+    if (dims.size() > out_dims.size()) {
+      *error = name + ": rank grows";
+      return false;
+    }
+    const size_t offset = out_dims.size() - dims.size();
+    for (size_t i = 0; i < dims.size(); ++i) {
+      if (dims[i] != 1 && dims[i] != out_dims[offset + i]) {
+        *error = name + ": target shape is not a broadcast of the input";
+        return false;
+      }
+    }
+    finish(BroadcastTo(e, x, dims, out_dims));
+    return true;
+  }
+
   if (name == "pd_op.relu") {
     std::string x;
     std::vector<int64_t> dims;

@@ -95,6 +95,9 @@ CASES = {
     # (its var would be typed from the arithmetic inside), so matmul+add fuse
     # and the per-op cast kernel produces the f64 result.
     "cast_out": {"x": [16, 8], "y": [8, 8], "b": [8], "kind": "cast_out"},
+    # expand [1, 6] -> [4, 6] + relu: broadcast to a bigger rank-2 shape. No
+    # per-op expand kernel exists, so this is fusion-only.
+    "expand": {"x": [1, 6], "kind": "expand", "fused_only": True},
     # Unary/binary elementwise emitters in one region: exp, abs, sqrt, add,
     # maximum, minimum.
     "elementwise": {"x": [4, 6], "y": [4, 6], "kind": "elementwise"},
@@ -150,6 +153,8 @@ def build_program(case):
             b2 = paddle.static.data("b2", shapes["b2"], "float32")
             hidden = relu(paddle.add(paddle.matmul(x, w1), b1))
             out = relu(paddle.add(paddle.matmul(hidden, w2), b2))
+        elif shapes.get("kind") == "expand":
+            out = relu(paddle.expand(x, shape=[4, 6]))
         elif shapes.get("kind") == "elementwise":
             y = paddle.static.data("y", shapes["y"], "float32")
             z = paddle.exp(x) + paddle.sqrt(paddle.abs(y))
@@ -276,6 +281,8 @@ def expected_output(case, feed):
     if kind == "concat":
         merged = np.concatenate([feed["x"], feed["y"]], axis=1)
         return [np.maximum(merged, 0)]
+    if kind == "expand":
+        return [np.maximum(np.broadcast_to(feed["x"], (4, 6)), 0)]
     if kind == "elementwise":
         z = np.exp(feed["x"]) + np.sqrt(np.abs(feed["y"]))
         return [np.maximum(z, np.minimum(feed["x"], feed["y"]))]
