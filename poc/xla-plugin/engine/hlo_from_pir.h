@@ -907,7 +907,9 @@ inline bool EmitOp(Emitter* e, pir::Operation* op, std::string* error) {
   };
 
   if (name == "pd_op.add" || name == "pd_op.subtract" ||
-      name == "pd_op.multiply" || name == "pd_op.divide") {
+      name == "pd_op.multiply" || name == "pd_op.divide" ||
+      name == "pd_op.maximum" || name == "pd_op.minimum" ||
+      name == "pd_op.power") {
     std::string lhs;
     std::string rhs;
     std::vector<int64_t> lhs_dims;
@@ -919,9 +921,36 @@ inline bool EmitOp(Emitter* e, pir::Operation* op, std::string* error) {
     const char* hlo_op = name == "pd_op.add"          ? "add"
                          : name == "pd_op.subtract"   ? "subtract"
                          : name == "pd_op.multiply"   ? "multiply"
+                         : name == "pd_op.maximum"    ? "maximum"
+                         : name == "pd_op.minimum"    ? "minimum"
+                         : name == "pd_op.power"      ? "power"
                                                       : "divide";
     finish(EmitBinary(e, hlo_op, lhs, lhs_dims, rhs, rhs_dims, out_dims));
     return true;
+  }
+
+  // Unary elementwise ops whose StableHLO spelling is a direct rename.
+  {
+    static const std::unordered_map<std::string, const char*> kUnary = {
+        {"pd_op.exp", "exponential"}, {"pd_op.sqrt", "sqrt"},
+        {"pd_op.rsqrt", "rsqrt"},     {"pd_op.tanh", "tanh"},
+        {"pd_op.abs", "abs"},         {"pd_op.neg", "negate"},
+        {"pd_op.log", "log"}};
+    auto unary = kUnary.find(name);
+    if (unary != kUnary.end()) {
+      std::string x;
+      std::vector<int64_t> dims;
+      if (!operand(0, &x, &dims)) {
+        *error = name + ": operand is not an emitted value";
+        return false;
+      }
+      if (dims != out_dims) {
+        *error = name + ": changes the shape";
+        return false;
+      }
+      finish(EmitUnary(e, unary->second, x, dims));
+      return true;
+    }
   }
 
   if (name == "pd_op.relu") {

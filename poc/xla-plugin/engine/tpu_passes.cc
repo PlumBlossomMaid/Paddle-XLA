@@ -63,7 +63,11 @@ bool IsSupportedName(const std::string &name) {
          name == "pd_op.slice" || name == "pd_op.reshape" ||
          name == "pd_op.squeeze" || name == "pd_op.unsqueeze" ||
          name == "pd_op.cast" || name == "pd_op.split" ||
-         name == "pd_op.mean";
+         name == "pd_op.mean" || name == "pd_op.maximum" ||
+         name == "pd_op.minimum" || name == "pd_op.power" ||
+         name == "pd_op.exp" || name == "pd_op.sqrt" ||
+         name == "pd_op.rsqrt" || name == "pd_op.tanh" ||
+         name == "pd_op.abs" || name == "pd_op.neg" || name == "pd_op.log";
 }
 
 int ElemWidth(const pir::Type &type) {

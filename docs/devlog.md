@@ -1026,3 +1026,11 @@ SIGSEGV），改成事前预检：
 坑：`stablehlo.convert %x : tensor<..> -> tensor<..>` 这种"裸"写法在这里解析失败
 （`expected operation name in quotes`），必须写成 `: (tensor<..>) -> tensor<..>`，
 和 region 内发射器保持一致。
+
+## 2026-12-05　elementwise 发射器补齐
+
+`pd_op.exp/abs/sqrt/rsqrt/tanh/neg/log` 走同一张"改名表"（`stablehlo.exponential`
+是唯一的例外拼写），`pd_op.maximum/minimum/power` 并入二元分支（支持原有广播）。
+marker 白名单同步。新增 `elementwise` 用例：`maximum(exp(x)+sqrt(abs(y)),
+minimum(x,y))`，6 个算子、2 个输入、1 个 region，与 numpy / 逐算子一致。
+本容器 `52 passed, 1 skipped`。

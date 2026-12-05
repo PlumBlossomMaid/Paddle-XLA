@@ -95,6 +95,9 @@ CASES = {
     # (its var would be typed from the arithmetic inside), so matmul+add fuse
     # and the per-op cast kernel produces the f64 result.
     "cast_out": {"x": [16, 8], "y": [8, 8], "b": [8], "kind": "cast_out"},
+    # Unary/binary elementwise emitters in one region: exp, abs, sqrt, add,
+    # maximum, minimum.
+    "elementwise": {"x": [4, 6], "y": [4, 6], "kind": "elementwise"},
     # concat whose axis is a runtime tensor: the output shape is dynamic, so
     # nothing can be emitted. The extract pass must skip the group and let the
     # per-op concat kernel run; before the pre-check the group survived and
@@ -147,6 +150,10 @@ def build_program(case):
             b2 = paddle.static.data("b2", shapes["b2"], "float32")
             hidden = relu(paddle.add(paddle.matmul(x, w1), b1))
             out = relu(paddle.add(paddle.matmul(hidden, w2), b2))
+        elif shapes.get("kind") == "elementwise":
+            y = paddle.static.data("y", shapes["y"], "float32")
+            z = paddle.exp(x) + paddle.sqrt(paddle.abs(y))
+            out = paddle.maximum(z, paddle.minimum(x, y))
         elif shapes.get("kind") == "concat":
             y = paddle.static.data("y", shapes["y"], "float32")
             out = relu(paddle.concat([x, y], axis=1))
@@ -269,6 +276,9 @@ def expected_output(case, feed):
     if kind == "concat":
         merged = np.concatenate([feed["x"], feed["y"]], axis=1)
         return [np.maximum(merged, 0)]
+    if kind == "elementwise":
+        z = np.exp(feed["x"]) + np.sqrt(np.abs(feed["y"]))
+        return [np.maximum(z, np.minimum(feed["x"], feed["y"]))]
     if kind == "concat_dynamic_axis":
         merged = np.concatenate([feed["x"], feed["y"]], axis=1)
         return [np.maximum(merged, 0)]
