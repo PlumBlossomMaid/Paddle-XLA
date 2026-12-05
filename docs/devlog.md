@@ -1041,3 +1041,9 @@ minimum(x,y))`，6 个算子、2 个输入、1 个 region，与 numpy / 逐算�
 "新形状是输入的右对齐广播"（秩不能变大、每个非 1 维必须相等），然后复用 `BroadcastTo`
 （它会左侧补 1）。用例 `expand`：`[1,6] -> [4,6]` 再 relu，融合区 2 算子；expand 没有
 逐算子 kernel，因此只与 numpy 比对。本容器 `53 passed, 1 skipped`。
+
+## 2026-12-05　sigmoid 发射器
+
+StableHLO 没有 sigmoid，按 `1 / (1 + exp(-x))` 用 negate/exponential/add/divide 拼；
+不能复用 `EmitUnary` 的常量路径（那里没有标量常量），直接写 `stablehlo.constant dense<1.0>`。
+用例 `sigmoid`：sigmoid + relu 两个算子一个 region。本容器 `55 passed, 1 skipped`。

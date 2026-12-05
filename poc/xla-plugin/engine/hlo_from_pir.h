@@ -977,6 +977,26 @@ inline bool EmitOp(Emitter* e, pir::Operation* op, std::string* error) {
     return true;
   }
 
+  // sigmoid(x) = 1 / (1 + exp(-x)); StableHLO has no sigmoid op.
+  if (name == "pd_op.sigmoid") {
+    std::string x;
+    std::vector<int64_t> dims;
+    if (!operand(0, &x, &dims)) {
+      *error = name + ": operand is not an emitted value";
+      return false;
+    }
+    const std::string type = pxla::TensorType(dims, e->elem().c_str());
+    const std::string one = e->New();
+    e->body += "    " + one + " = stablehlo.constant dense<1.0> : " + type +
+               "\n";
+    const std::string negated = EmitUnary(e, "negate", x, dims);
+    const std::string exponent = EmitUnary(e, "exponential", negated, dims);
+    const std::string denominator =
+        EmitBinary(e, "add", one, dims, exponent, dims, dims);
+    finish(EmitBinary(e, "divide", one, dims, denominator, dims, dims));
+    return true;
+  }
+
   if (name == "pd_op.relu") {
     std::string x;
     std::vector<int64_t> dims;

@@ -95,6 +95,8 @@ CASES = {
     # (its var would be typed from the arithmetic inside), so matmul+add fuse
     # and the per-op cast kernel produces the f64 result.
     "cast_out": {"x": [16, 8], "y": [8, 8], "b": [8], "kind": "cast_out"},
+    # sigmoid has no StableHLO op; the emitter builds it from negate/exp/add.
+    "sigmoid": {"x": [4, 6], "kind": "sigmoid"},
     # expand [1, 6] -> [4, 6] + relu: broadcast to a bigger rank-2 shape. No
     # per-op expand kernel exists, so this is fusion-only.
     "expand": {"x": [1, 6], "kind": "expand", "fused_only": True},
@@ -153,6 +155,8 @@ def build_program(case):
             b2 = paddle.static.data("b2", shapes["b2"], "float32")
             hidden = relu(paddle.add(paddle.matmul(x, w1), b1))
             out = relu(paddle.add(paddle.matmul(hidden, w2), b2))
+        elif shapes.get("kind") == "sigmoid":
+            out = relu(paddle.nn.functional.sigmoid(x))
         elif shapes.get("kind") == "expand":
             out = relu(paddle.expand(x, shape=[4, 6]))
         elif shapes.get("kind") == "elementwise":
@@ -281,6 +285,8 @@ def expected_output(case, feed):
     if kind == "concat":
         merged = np.concatenate([feed["x"], feed["y"]], axis=1)
         return [np.maximum(merged, 0)]
+    if kind == "sigmoid":
+        return [np.maximum(1.0 / (1.0 + np.exp(-feed["x"])), 0)]
     if kind == "expand":
         return [np.maximum(np.broadcast_to(feed["x"], (4, 6)), 0)]
     if kind == "elementwise":
