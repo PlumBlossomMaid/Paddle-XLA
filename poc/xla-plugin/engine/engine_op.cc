@@ -623,36 +623,11 @@ class TpuReplaceWithEngineOpPattern
     if (group_ops.empty()) {
       return false;
     }
+    const std::vector<pir::Operation *> grouped_ops(group_ops.begin(),
+                                                    group_ops.end());
 
-    std::unordered_set<pir::Operation *> op_set(group_ops.begin(),
-                                               group_ops.end());
     std::vector<pir::Value> inputs;
-    std::unordered_set<pir::Value> visited;
-    for (auto *inner : group_ops) {
-      for (auto &value : inner->operands_source()) {
-        if (!value || !value.type()) continue;
-        if (op_set.count(value.defining_op())) continue;
-        if (visited.count(value)) continue;
-        // Compile-time integer tensors (concat axis, slice starts/ends) stay
-        // out of the program args; the emitter reads them from the producer.
-        if (tpu_engine::IsIntConstantTensor(value)) continue;
-        visited.insert(value);
-        // builtin.group only accepts a flat vector of dense tensors, so a
-        // packed operand list (concat's inputs) is unpacked here.
-        if (value.type() && value.type().isa<pir::VectorType>()) {
-          pir::Operation *pack = value.defining_op();
-          if (pack != nullptr) {
-            for (pir::Value element : pack->operands_source()) {
-              if (!element || visited.count(element)) continue;
-              visited.insert(element);
-              inputs.push_back(element);
-            }
-            continue;
-          }
-        }
-        inputs.push_back(value);
-      }
-    }
+    tpu_engine::CollectGroupInputs(grouped_ops, &inputs);
 
     const std::vector<pir::Value> outputs = op->results();
     std::vector<std::string> input_names;
@@ -675,12 +650,15 @@ class TpuReplaceWithEngineOpPattern
     }
 
     // Emit the whole region as one StableHLO module while shapes and
-    // attributes are still static. If any op has no emitter, leave the group
-    // alone and let the per-op kernels run it (L2 fallback). Emission must
-    // happen before any rewrite, otherwise a false return leaves a dangling op.
+    // attributes are still static. The extract pass already ran exactly this
+    // check on the same op list, so a failure here means the IR changed shape
+    // in between; refuse rather than emit a partial program. Emission must
+    // happen before any rewrite, otherwise a false return leaves a dangling
+    // op behind.
     std::string mlir;
     std::string why;
-    if (!tpu_engine::BuildHloForGroup(block, inputs, outputs, &mlir, &why)) {
+    if (!tpu_engine::BuildHloForOps(grouped_ops, block, inputs, outputs, &mlir,
+                                    &why)) {
       if (std::getenv("TPU_ENGINE_DEBUG") != nullptr) {
         std::cout << "[tpu-engine] skip fusion: " << why << std::endl;
       }

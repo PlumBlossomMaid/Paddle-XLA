@@ -18,7 +18,9 @@
 // text and graph_engine_execute only has to move buffers.
 //
 // Emission is all-or-nothing: an unsupported op makes the caller keep the
-// group unfused (per-op kernels still handle it). That is the L2 fallback.
+// ops unfused (per-op kernels still handle them). That is the L2 fallback,
+// and it is why the extract pass runs this translation as a dry check before
+// a builtin.group is created at all.
 
 #pragma once
 
@@ -29,6 +31,7 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "hlo.h"
@@ -405,6 +408,43 @@ inline bool IsIntConstantTensor(pir::Value value) {
   }
   std::vector<int64_t> ignored;
   return ConstantIntVector(value, &ignored);
+}
+
+// Inputs of a fused region: values defined outside the grouped ops, in the
+// order the body first uses them. Compile-time integer constants stay out of
+// the program args, and a packed operand list (concat's inputs) is unpacked,
+// because builtin.group only accepts a flat vector of dense tensors.
+//
+// Shared by the pre-grouping check and the replacement pass, so the dry run
+// sees exactly the argument list the real emission will see.
+inline void CollectGroupInputs(const std::vector<pir::Operation*>& ops,
+                               std::vector<pir::Value>* inputs) {
+  const std::unordered_set<pir::Operation*> op_set(ops.begin(), ops.end());
+  std::unordered_set<pir::Value> visited;
+  inputs->clear();
+  for (pir::Operation* inner : ops) {
+    for (auto& value : inner->operands_source()) {
+      if (!value || !value.type()) continue;
+      if (op_set.count(value.defining_op())) continue;
+      if (visited.count(value)) continue;
+      // Compile-time integer tensors (concat axis, slice starts/ends) stay
+      // out of the program args; the emitter reads them from the producer.
+      if (IsIntConstantTensor(value)) continue;
+      visited.insert(value);
+      if (value.type().isa<pir::VectorType>()) {
+        pir::Operation* pack = value.defining_op();
+        if (pack != nullptr) {
+          for (pir::Value element : pack->operands_source()) {
+            if (!element || visited.count(element)) continue;
+            visited.insert(element);
+            inputs->push_back(element);
+          }
+          continue;
+        }
+      }
+      inputs->push_back(value);
+    }
+  }
 }
 
 inline int64_t Product(const std::vector<int64_t>& dims) {
@@ -1392,12 +1432,18 @@ inline bool EmitOp(Emitter* e, pir::Operation* op, std::string* error) {
 
 // `inputs` are the values entering the group (they become %arg0..N in order),
 // `outputs` the values the group yields. Returns the MLIR text or false when
-// any part of the block cannot be emitted.
-inline bool BuildHloForGroup(pir::Block* block,
-                             const std::vector<pir::Value>& inputs,
-                             const std::vector<pir::Value>& outputs,
-                             std::string* mlir,
-                             std::string* error) {
+// any part of the block cannot be emitted. Emission only reads the IR, so the
+// same routine runs as a dry check before a group is created.
+//
+// `block` is the group body (ending with cf.yield) when the ops are already
+// grouped; a dry run passes nullptr and the outputs are values the ops
+// themselves produce.
+inline bool BuildHloForOps(const std::vector<pir::Operation*>& ops,
+                           pir::Block* block,
+                           const std::vector<pir::Value>& inputs,
+                           const std::vector<pir::Value>& outputs,
+                           std::string* mlir,
+                           std::string* error) {
   if (inputs.empty() || outputs.empty()) {
     *error = "group has no inputs or no outputs";
     return false;
@@ -1471,7 +1517,7 @@ inline bool BuildHloForGroup(pir::Block* block,
     args += arg + ": " + pxla::TensorType(dims, elem.c_str());
   }
 
-  for (pir::Operation* op : block->ops()) {
+  for (pir::Operation* op : ops) {
     if (op->name() == "cf.yield") {
       continue;  // terminator: outputs come from the group's results
     }
@@ -1482,37 +1528,48 @@ inline bool BuildHloForGroup(pir::Block* block,
 
   // Group results are the group op's own values; the mapping to emitted SSA
   // names goes through the terminator's operands (a single vector operand is
-  // the pir::CombineOp that packs several inner values).
-  pir::Operation* terminator = block->ops().back();
-  if (terminator == nullptr || terminator->name() != "cf.yield") {
-    *error = "group block does not end with cf.yield";
-    return false;
+  // the pir::CombineOp that packs several inner values). Before grouping there
+  // is no terminator yet and the outputs are the ops' own values.
+  pir::Operation* terminator = nullptr;
+  if (block != nullptr && !block->ops().empty()) {
+    terminator = block->ops().back();
   }
   std::vector<std::string> yielded_ssa;
-  for (pir::Value yielded : terminator->operands_source()) {
-    auto it = e.names.find(yielded);
-    if (it != e.names.end()) {
-      yielded_ssa.push_back(it->second);
-      continue;
-    }
-    if (yielded.type().isa<pir::VectorType>()) {
-      pir::Operation* pack = yielded.defining_op();
-      if (pack == nullptr) {
-        *error = "group yields a vector that is not produced by an op";
-        return false;
+  if (terminator != nullptr && terminator->name() == "cf.yield") {
+    for (pir::Value yielded : terminator->operands_source()) {
+      auto it = e.names.find(yielded);
+      if (it != e.names.end()) {
+        yielded_ssa.push_back(it->second);
+        continue;
       }
-      for (pir::Value element : pack->operands_source()) {
-        auto inner = e.names.find(element);
-        if (inner == e.names.end()) {
-          *error = "group yields a vector element without a name";
+      if (yielded.type().isa<pir::VectorType>()) {
+        pir::Operation* pack = yielded.defining_op();
+        if (pack == nullptr) {
+          *error = "group yields a vector that is not produced by an op";
           return false;
         }
-        yielded_ssa.push_back(inner->second);
+        for (pir::Value element : pack->operands_source()) {
+          auto inner = e.names.find(element);
+          if (inner == e.names.end()) {
+            *error = "group yields a vector element without a name";
+            return false;
+          }
+          yielded_ssa.push_back(inner->second);
+        }
+        continue;
       }
-      continue;
+      *error = "group yield operand is not an emitted value";
+      return false;
     }
-    *error = "group yield operand is not an emitted value";
-    return false;
+  } else {
+    for (const pir::Value& output : outputs) {
+      auto it = e.names.find(output);
+      if (it == e.names.end()) {
+        *error = "group output is not an emitted value";
+        return false;
+      }
+      yielded_ssa.push_back(it->second);
+    }
   }
   if (yielded_ssa.size() != outputs.size()) {
     *error = "group yields " + std::to_string(yielded_ssa.size()) +

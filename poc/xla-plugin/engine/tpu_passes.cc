@@ -15,7 +15,8 @@
 // Translate passes for the TPU custom engine.
 //
 //   tpu_op_marker_pass        mark ops the engine can lower (static shape)
-//   tpu_sub_graph_extract_pass  group marked ops into pir::GroupOp
+//   tpu_sub_graph_extract_pass  group marked ops into pir::GroupOp, but only
+//                               those the emitter can translate (dry run)
 //   tpu_replace_with_engine_op_pass  group -> tpu_engine_op (region kept)
 //
 // Enabled with:
@@ -26,6 +27,7 @@
 #include <string>
 #include <vector>
 
+#include "engine/hlo_from_pir.h"
 #include "paddle/fluid/pir/transforms/sub_graph_detector.h"
 #include "paddle/pir/include/core/builtin_attribute.h"
 #include "paddle/pir/include/core/builtin_op.h"
@@ -111,6 +113,24 @@ class TpuSubGraphExtractPass : public pir::Pass {
           std::cout << " " << grouped->name();
         }
         std::cout << std::endl;
+      }
+      // Translate before grouping. A group that cannot be emitted would stay
+      // in the program and then fail in pd_op_to_kernel_pass ("builtin.group
+      // kernel output args ... defs should equal op outputs"), because there
+      // is no way to ungroup it safely. Checking the same op list the
+      // replacement pass will see keeps the unsupported ops on their per-op
+      // kernels, which is the L2 fallback this design promises.
+      std::vector<pir::Value> inputs;
+      tpu_engine::CollectGroupInputs(group_ops, &inputs);
+      std::vector<pir::Value> outputs = pir::AnalysisOutputs(group_ops);
+      std::string mlir;
+      std::string why;
+      if (!tpu_engine::BuildHloForOps(
+              group_ops, nullptr, inputs, outputs, &mlir, &why)) {
+        if (DebugEnabled()) {
+          std::cout << "[tpu-engine] not fusing: " << why << std::endl;
+        }
+        continue;
       }
       pir::ReplaceWithGroupOp(&block, group_ops);
     }

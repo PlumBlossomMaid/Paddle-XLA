@@ -92,10 +92,20 @@ CASES = {
         "x_dtype": "int64",
     },
     # NOTE: matmul+add -> cast to f64 fuses and emits correct StableHLO, but
-    # the lowered var is still f32, so execute refuses it with a size guard
-    # (see devlog 2026-12-05). Enable once the lowered output type follows the
-    # region result type.
+    # the lowered var is still f32. Retyping the region's yielded value to the
+    # engine's output type does not reach the var the instruction allocates
+    # (the value reports f64 at execute, the tensor stays f32), so execute
+    # refuses it with the size guard. Still open.
     # "cast_out": {...}
+    # concat whose axis is a runtime tensor: the output shape is dynamic, so
+    # nothing can be emitted. The extract pass must skip the group and let the
+    # per-op concat kernel run; before the pre-check the group survived and
+    # killed pd_op_to_kernel_pass.
+    "concat_dynamic_axis": {
+        "x": [2, 4],
+        "y": [2, 4],
+        "kind": "concat_dynamic_axis",
+    },
     # split + relu: one op with three results feeding an elementwise add.
     "split": {"x": [2, 6], "kind": "split", "fused_only": True},
     # mean over the last axis, then relu.
@@ -142,6 +152,10 @@ def build_program(case):
         elif shapes.get("kind") == "concat":
             y = paddle.static.data("y", shapes["y"], "float32")
             out = relu(paddle.concat([x, y], axis=1))
+        elif shapes.get("kind") == "concat_dynamic_axis":
+            y = paddle.static.data("y", shapes["y"], "float32")
+            axis = paddle.static.data("axis", [], "int32")
+            out = relu(paddle.concat([x, y], axis=axis))
         elif shapes.get("kind") == "split":
             q, _k, v = paddle.split(x, 3, axis=-1)
             out = relu(paddle.add(q, v))
@@ -216,6 +230,12 @@ NON_TENSOR_KEYS = {
 
 
 def make_feed(case, rng):
+    if CASES[case].get("kind") == "concat_dynamic_axis":
+        return {
+            "x": rng.standard_normal(CASES[case]["x"]).astype("float32"),
+            "y": rng.standard_normal(CASES[case]["y"]).astype("float32"),
+            "axis": np.array(1, "int32"),
+        }
     if CASES[case].get("x_dtype") == "int64":
         return {"x": rng.integers(-4, 5, size=CASES[case]["x"])}
     return {
@@ -249,6 +269,9 @@ def expected_output(case, feed):
     if kind == "cast_out":
         return [(feed["x"] @ feed["y"] + feed["b"]).astype("float64")]
     if kind == "concat":
+        merged = np.concatenate([feed["x"], feed["y"]], axis=1)
+        return [np.maximum(merged, 0)]
+    if kind == "concat_dynamic_axis":
         merged = np.concatenate([feed["x"], feed["y"]], axis=1)
         return [np.maximum(merged, 0)]
     if kind == "pad":
