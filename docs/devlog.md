@@ -1080,3 +1080,22 @@ region）。权重作为 feed 传入，两条路径的上传成本一致。
 融合仍然是 6 算子一个 region（matmul/add/relu/matmul/add/softmax，5 输入）。
 参数作为 persistable 常驻设备后不再每次上传，1000 张从 3.227 ms 降到 1.535 ms（逐算子）
 / 0.553 ms（融合），**2.77x**；两条路径概率完全相同、预测一致率 1.000000。
+
+## 2026-12-05　CPU / TPU 逐算子 / TPU 融合四路对照
+
+`examples/bench_paths.py` 用同一份权重、同一 batch（1000 张）、f32 对 f32 测四条路径：
+
+| 路径 | acc | 纯前向 ms | 相对 CPU | 含回拷 ms | 相对 CPU |
+| --- | --- | --- | --- | --- | --- |
+| cpu-dygraph | 0.9448 | 7.86 | 1.00x | 7.63 | 1.00x |
+| cpu-static | 0.9448 | 7.95 | ~1.0x | 7.94 | ~1.0x |
+| tpu-per-op | 0.9448 | 1.69 | 4.6x | 1.82 | 4.2x |
+| tpu-fused | 0.9448 | 0.52 | 15x | 0.74 | 10x |
+
+两次复跑波动 ~10%。结论：这个 MLP 只有 0.2 GFLOP/1000 张，CPU 的 7.8 ms 里大部分是
+框架开销，TPU 赢在"6 次 dispatch → 1 次 Execute"；融合相对逐算子本身约 3x。
+
+坑（浪费了半小时）：`set_state_dict` 对不上的 key 只 warning 不报错。给
+`MnistMLP` 套一层 `WithSoftmax` 之后参数名变成 `model.fc1.weight`，直接喂
+`{'fc1.weight': ...}` 会被静默跳过，准确率从 0.9448 掉到 0.10 却"跑得很正常"。
+正确顺序是先 `MnistMLP().set_state_dict(state)` 再包 wrapper。

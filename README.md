@@ -172,16 +172,22 @@ cd poc/xla-plugin
 CUSTOM_DEVICE_ROOT=$(pwd) python3 examples/mnist_end_to_end.py
 ~~~
 
-本容器实测（v5e-1 单芯片，20000 张训练 / 10000 张测试，784-128-10 MLP）：
+本容器实测（v5e-1 单芯片，20000 张训练 / 10000 张测试，784-128-10 MLP + softmax，
+batch 1000，f32 对 f32；CPU 为 Colab 的 24 核 vCPU）：
 
-| 路径 | 准确率 | ms/1000 张 |
-| --- | --- | --- |
-| 逐算子（6 个 kernel） | 0.9448 | 1.535 |
-| 全图融合（1 个 region） | 0.9448 | 0.553 |
+| 路径 | 准确率 | ms/1000 张 | 相对 CPU |
+| --- | --- | --- | --- |
+| CPU dygraph | 0.9448 | 7.86 | 1.00x |
+| CPU to_static | 0.9448 | 7.95 | ~1.0x |
+| TPU 逐算子（6 个 kernel） | 0.9448 | 1.69 | **4.6x** |
+| TPU 全图融合（1 个 region） | 0.9448 | 0.52 | **15x** |
+
+`python3 examples/bench_paths.py` 复现这张表（纯前向；TPU 结果留在设备上，`numpy()`
+回拷约 +0.2 ms，计入回拷后分别是 4.2x / 10.4x）。融合本身比逐算子再快约 3x。
 
 融合是把 `matmul → add → relu → matmul → add → softmax` 整块翻成一张 2048 字节的
-StableHLO、一次 PJRT Execute；两条路径的概率逐元素完全相同（max diff 0），
-预测一致率 1.000000，稳态 **2.77x**。脚本最后会用 ASCII 画出三张测试图与预测结果。
+StableHLO、一次 PJRT Execute；两条 TPU 路径的概率逐元素完全相同（max diff 0），
+预测一致率 1.000000。脚本最后会用 ASCII 画出三张测试图与预测结果。
 
 两个和写法相关的点：`to_static` 必须 `full_graph=True`，否则它保留 dygraph 回退路径、
 引擎 pass 根本不会跑；`forward` 返回 logits（`CrossEntropyLoss` 要 logits），推理时再套
