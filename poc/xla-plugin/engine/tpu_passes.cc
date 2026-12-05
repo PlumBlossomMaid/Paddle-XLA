@@ -57,7 +57,8 @@ bool IsSupportedName(const std::string &name) {
          name == "pd_op.gelu" || name == "pd_op.layer_norm" ||
          name == "pd_op.pad" || name == "pd_op.concat" ||
          name == "pd_op.slice" || name == "pd_op.reshape" ||
-         name == "pd_op.squeeze" || name == "pd_op.unsqueeze";
+         name == "pd_op.squeeze" || name == "pd_op.unsqueeze" ||
+         name == "pd_op.cast";
 }
 
 class TpuOpMarkerPass : public pir::Pass {

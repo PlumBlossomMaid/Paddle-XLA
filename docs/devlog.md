@@ -829,3 +829,24 @@ op 属性），模型里的"降维切片"表现为 `slice` + `squeeze` 两个 op
 
 验证：`tests/test_engine.py` 增至 12 例，新增 `slice`（两轴）与 `slice_squeeze`
 （slice + squeeze），与 numpy 误差 0；`test_ops` / `test_mlp` PASS，flake8 干净。
+
+## 2026-12-05　cast：混合 elem 的输入，与一个未解释的 fetch 尺寸错配
+
+`pd_op.cast` 用 `stablehlo.convert` 桥接。为了让 `int64 索引/权重 -> f32` 这类
+"进图就转"的形态能融合，改了两处假设：
+
+1. **子图输入不再要求和输出同 elem**。签名按值自己的类型写，`Emitter` 多一张
+   `elems` 侧表（缺省是整块的 elem），cast 例外地先于"输出 elem 必须等于工作 elem"
+   的检查。
+2. **工作 elem 取输入里出现次数最多的浮点类型**，而不是输出类型。否则
+   `f32 计算 -> cast f64 输出` 会让所有算术算子都撞上"mixed element types"。
+
+`cast_in`（int64 `[2,6]` -> cast f32 -> relu）误差 0，稳过。
+
+**未解释的问题**：`matmul + add -> cast f64` 能融合、HLO 也正确
+（`func.func @main(...) -> tensor<4x8xf64>`，最后一条 `stablehlo.convert`），
+但取回结果时宿主侧只给了 128 字节（f32 `[4,8]`）去接 256 字节的 f64 buffer，
+`PJRT_Buffer_ToHostBuffer` 报 `dst_size must be >= 256, got 128`。也就是说
+engine 输出 var 的 dtype 仍按工作 elem（f32）分配，没跟着 group result（f64）走。
+下一步应查 `custom_engine_instruction` 里输出 var 的注册路径（GetEngineOutputs
+对 region 内 value 的映射），而不是发射器。该用例暂时留在测试套件外。

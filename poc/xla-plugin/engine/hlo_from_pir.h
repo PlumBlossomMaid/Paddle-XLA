@@ -104,8 +104,16 @@ class Emitter {
 
   const std::string& elem() const { return elem_; }
 
+  // Most values are in the group's element type; a cast may introduce a value
+  // in another type, which only another cast can consume.
+  std::string ElemAt(pir::Value value) const {
+    auto it = elems.find(value);
+    return it == elems.end() ? elem_ : it->second;
+  }
+
   std::string body;
   std::unordered_map<pir::Value, std::string> names;
+  std::unordered_map<pir::Value, std::string> elems;
 
  private:
   std::string elem_;
@@ -629,6 +637,44 @@ inline bool EmitOp(Emitter* e, pir::Operation* op, std::string* error) {
     *error = name + ": unsupported or dynamic result type";
     return false;
   }
+  if (name == "pd_op.cast") {
+    // Casts bridge element types: the source keeps its own type, everything
+    // else in the region works in the group's type. A value in a foreign type
+    // can therefore only be consumed by another cast.
+    if (op->num_operands() < 1) {
+      *error = name + ": missing operand";
+      return false;
+    }
+    pir::Value source = op->operand_source(0);
+    auto it = e->names.find(source);
+    if (it == e->names.end()) {
+      *error = name + ": operand is not an emitted value";
+      return false;
+    }
+    std::vector<int64_t> source_dims;
+    std::string source_elem;
+    if (!ValueInfo(source, &source_dims, &source_elem)) {
+      *error = name + ": unsupported source type";
+      return false;
+    }
+    if (source_dims != out_dims) {
+      *error = name + ": cast changes the shape";
+      return false;
+    }
+    if (source_elem == out_elem) {
+      e->names[op->result(0)] = it->second;
+      e->elems[op->result(0)] = out_elem;
+      return true;
+    }
+    const std::string converted = e->New();
+    e->body += "    " + converted + " = stablehlo.convert " + it->second +
+               " : (" + pxla::TensorType(source_dims, source_elem.c_str()) +
+               ") -> " + pxla::TensorType(out_dims, out_elem.c_str()) + "\n";
+    e->names[op->result(0)] = converted;
+    e->elems[op->result(0)] = out_elem;
+    return true;
+  }
+
   if (out_elem != e->elem()) {
     *error = name + ": mixed element types are not supported";
     return false;
@@ -1205,21 +1251,58 @@ inline bool BuildHloForGroup(pir::Block* block,
     }
   }
 
-  Emitter e(out_elems[0]);
+  // The region computes in one element type. It is the most common floating
+  // type among the inputs rather than the output type, so a cast to a wider
+  // output type (f32 arithmetic -> f64 result) stays expressible; a cast
+  // inside the region bridges the odd one out.
+  std::string work_elem;
+  {
+    std::vector<std::string> floats;
+    for (pir::Value input : inputs) {
+      std::vector<int64_t> dims;
+      std::string elem;
+      if (!ValueInfo(input, &dims, &elem)) {
+        *error = "group input is not a static dense tensor";
+        return false;
+      }
+      if (!elem.empty() && elem[0] == 'f') {
+        floats.push_back(elem);
+      }
+    }
+    if (floats.empty()) {
+      work_elem = out_elems[0];
+    } else {
+      size_t best = 0;
+      for (const std::string& candidate : floats) {
+        const size_t count =
+            static_cast<size_t>(std::count(floats.begin(), floats.end(),
+                                           candidate));
+        if (count > best) {
+          best = count;
+          work_elem = candidate;
+        }
+      }
+    }
+  }
+
+  Emitter e(work_elem);
   std::string args;
   for (size_t i = 0; i < inputs.size(); ++i) {
     std::vector<int64_t> dims;
     std::string elem;
-    if (!ValueInfo(inputs[i], &dims, &elem) || elem != e.elem()) {
-      *error = "group input is not a static dense tensor of the output type";
+    if (!ValueInfo(inputs[i], &dims, &elem)) {
+      *error = "group input is not a static dense tensor";
       return false;
     }
     const std::string arg = "%arg" + std::to_string(i);
     e.names[inputs[i]] = arg;
+    // Inputs keep their own element type (a cast inside the region bridges
+    // it), so the signature is built from the value, not from the group type.
+    e.elems[inputs[i]] = elem;
     if (i != 0) {
       args += ", ";
     }
-    args += arg + ": " + pxla::TensorType(dims, e.elem().c_str());
+    args += arg + ": " + pxla::TensorType(dims, elem.c_str());
   }
 
   for (pir::Operation* op : block->ops()) {

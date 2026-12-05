@@ -84,6 +84,17 @@ CASES = {
         "ends": [1, 5],
         "decrease_axis": [0],
     },
+    # int64 input -> cast -> relu: the group mixes input element types.
+    "cast_in": {
+        "x": [2, 6],
+        "kind": "cast_in",
+        "fused_only": True,
+        "x_dtype": "int64",
+    },
+    # NOTE: matmul+add -> cast to f64 fuses and emits correct StableHLO, but
+    # the fetch copy still asks for f32-sized bytes (see devlog 2026-12-05),
+    # so the case stays out of the suite until the host-side dtype is fixed.
+    # "cast_out": {...}
     # Two linear+relu layers: one region of six ops, five graph inputs.
     "mlp2": {
         "x": [8, 16],
@@ -107,7 +118,9 @@ def build_program(case):
     startup_program = paddle.static.Program()
     relu = paddle.nn.functional.relu
     with paddle.static.program_guard(main_program, startup_program):
-        x = paddle.static.data("x", shapes["x"], "float32")
+        x = paddle.static.data(
+            "x", shapes["x"], shapes.get("x_dtype", "float32")
+        )
         if shapes.get("kind") == "mlp2":
             w1 = paddle.static.data("w1", shapes["w1"], "float32")
             b1 = paddle.static.data("b1", shapes["b1"], "float32")
@@ -118,6 +131,12 @@ def build_program(case):
         elif shapes.get("kind") == "concat":
             y = paddle.static.data("y", shapes["y"], "float32")
             out = relu(paddle.concat([x, y], axis=1))
+        elif shapes.get("kind") == "cast_in":
+            out = relu(paddle.cast(x, "float32"))
+        elif shapes.get("kind") == "cast_out":
+            y = paddle.static.data("y", shapes["y"], "float32")
+            b = paddle.static.data("b", shapes["b"], "float32")
+            out = paddle.cast(paddle.add(paddle.matmul(x, y), b), "float64")
         elif shapes.get("kind") in ("slice", "slice_squeeze"):
             out = paddle.slice(
                 x,
@@ -174,10 +193,13 @@ NON_TENSOR_KEYS = {
     "starts",
     "ends",
     "decrease_axis",
+    "x_dtype",
 }
 
 
 def make_feed(case, rng):
+    if CASES[case].get("x_dtype") == "int64":
+        return {"x": rng.integers(-4, 5, size=CASES[case]["x"])}
     return {
         name: rng.standard_normal(dims).astype("float32")
         for name, dims in CASES[case].items()
@@ -197,6 +219,10 @@ def expected_output(case, feed):
         for axis in sorted(CASES[case].get("decrease_axis", []), reverse=True):
             picked = np.squeeze(picked, axis=axis)
         return [np.maximum(picked, 0)]
+    if kind == "cast_in":
+        return [np.maximum(feed["x"], 0).astype("float32")]
+    if kind == "cast_out":
+        return [(feed["x"] @ feed["y"] + feed["b"]).astype("float64")]
     if kind == "concat":
         merged = np.concatenate([feed["x"], feed["y"]], axis=1)
         return [np.maximum(merged, 0)]
