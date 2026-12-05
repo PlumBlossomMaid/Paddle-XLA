@@ -65,6 +65,25 @@ CASES = {
         "paddings": [1, 0, 0, 0, 2, 1],
         "pad_value": 0.5,
     },
+    # slice on two axes + relu: starts/ends are full_int_array constants.
+    "slice": {
+        "x": [3, 8],
+        "kind": "slice",
+        "fused_only": True,
+        "axes": [0, 1],
+        "starts": [1, 2],
+        "ends": [3, 7],
+    },
+    # slice with decrease_axis: the squeezed dim comes back out of the reshape.
+    "slice_squeeze": {
+        "x": [1, 8],
+        "kind": "slice_squeeze",
+        "fused_only": True,
+        "axes": [0, 1],
+        "starts": [0, 1],
+        "ends": [1, 5],
+        "decrease_axis": [0],
+    },
     # Two linear+relu layers: one region of six ops, five graph inputs.
     "mlp2": {
         "x": [8, 16],
@@ -99,6 +118,17 @@ def build_program(case):
         elif shapes.get("kind") == "concat":
             y = paddle.static.data("y", shapes["y"], "float32")
             out = relu(paddle.concat([x, y], axis=1))
+        elif shapes.get("kind") in ("slice", "slice_squeeze"):
+            out = paddle.slice(
+                x,
+                axes=shapes["axes"],
+                starts=shapes["starts"],
+                ends=shapes["ends"],
+            )
+            drop = shapes.get("decrease_axis")
+            if drop:
+                out = paddle.squeeze(out, axis=drop)
+            out = relu(out)
         elif shapes.get("kind") == "pad":
             out = paddle.nn.functional.pad(
                 x,
@@ -135,7 +165,16 @@ def build_program(case):
     return main_program, startup_program, out
 
 
-NON_TENSOR_KEYS = {"kind", "fused_only", "paddings", "pad_value"}
+NON_TENSOR_KEYS = {
+    "kind",
+    "fused_only",
+    "paddings",
+    "pad_value",
+    "axes",
+    "starts",
+    "ends",
+    "decrease_axis",
+}
 
 
 def make_feed(case, rng):
@@ -148,6 +187,16 @@ def make_feed(case, rng):
 
 def expected_output(case, feed):
     kind = CASES[case].get("kind")
+    if kind in ("slice", "slice_squeeze"):
+        index = [slice(None)] * len(CASES[case]["x"])
+        for axis, begin, end in zip(
+            CASES[case]["axes"], CASES[case]["starts"], CASES[case]["ends"]
+        ):
+            index[axis] = slice(begin, end)
+        picked = feed["x"][tuple(index)]
+        for axis in sorted(CASES[case].get("decrease_axis", []), reverse=True):
+            picked = np.squeeze(picked, axis=axis)
+        return [np.maximum(picked, 0)]
     if kind == "concat":
         merged = np.concatenate([feed["x"], feed["y"]], axis=1)
         return [np.maximum(merged, 0)]

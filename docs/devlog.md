@@ -804,3 +804,28 @@ axis 支持任意维（reduced 维度用显式轴列表广播，不能依赖右�
 - 下一步优先补 concat/pad/cast/slice 这类能减少断图的算子，再拿真实模型量
   "每个模型断几次图"。layer_norm 的 mean/variance 现在已按静态 shape 产出（前向可用）。目前 `test_engine.py` 的 MLP 用例已经是 6 算子/1 region，
   且只用了 5 个图输入——可当作后续断图统计的基线。
+
+## 2026-12-05　slice 与 reshape 家族：把常量边界从 program args 里摘出来
+
+补齐了发射器的 `slice` / `reshape` / `squeeze` / `unsqueeze`，pass 白名单同步。
+
+**slice 的坑在操作数形态**：`starts` / `ends` 不是属性、也不是标量，而是
+`pd_op.full_int_array` 产出的 int64 张量，值挂在 `value` 的 `ArrayAttribute` 上。
+之前只折叠"1 元素 int 常量"（concat 的轴），于是一维切片能进融合、多轴切片的
+`[N]` 常量会变成 engine 的 i64 program arg，而 `BuildHloForGroup` 要求所有输入与
+输出同 elem，结果整段放弃融合——现象是"看起来支持 slice，实际多轴就不融合"。
+
+现在 `ConstantIntVector` 统一读 `full_int_array` 与 `full` 标量，`IsIntConstantTensor`
+把任意 int32/int64 常量张量都视为编译期元数据，不再进 program args。切片的
+Python 语义（负数下标、越界钳制）在发射器里显式归一化，再去生成 `stablehlo.slice`。
+
+`reshape` / `squeeze` / `unsqueeze` 共用一条分支：infermeta 已经把静态 `out_dims`
+算好，只要元素数不变就发一条 `stablehlo.reshape`——`reshape` 的 shape 输入是常量
+还是动态张量都不影响，因为它们本来就不参与计算。
+
+另外记一条 API 事实：`paddle.slice` 的 Python 形参里**没有** `decrease_axis`（那是
+op 属性），模型里的"降维切片"表现为 `slice` + `squeeze` 两个 op；发射器仍保留
+`decrease_axis` 分支，直接构造的 op 也能翻。
+
+验证：`tests/test_engine.py` 增至 12 例，新增 `slice`（两轴）与 `slice_squeeze`
+（slice + squeeze），与 numpy 误差 0；`test_ops` / `test_mlp` PASS，flake8 干净。

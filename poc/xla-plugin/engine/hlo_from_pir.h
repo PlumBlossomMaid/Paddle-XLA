@@ -22,6 +22,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
@@ -345,23 +346,57 @@ inline bool ConstantScalarValue(pir::Value value, double* out) {
   return false;
 }
 
-// Integer scalars produced by pd_op.full are compile-time metadata (concat's
-// axis tensor, for example): folding them keeps them out of the program args.
-inline bool IsIntScalarConstant(pir::Value value) {
+// Reads a compile-time integer vector. Whether the producer is
+// `pd_op.full_int_array` (slice's starts/ends, reshape's shape) or a
+// `pd_op.full` scalar, the value is known at translate time.
+inline bool ConstantIntVector(pir::Value value, std::vector<int64_t>* out) {
+  if (!value || !value.defining_op()) {
+    return false;
+  }
+  pir::Operation* producer = value.defining_op();
+  if (producer->name() == "pd_op.full_int_array" &&
+      producer->HasAttribute("value")) {
+    auto array = producer->attribute("value").dyn_cast<pir::ArrayAttribute>();
+    if (!array) {
+      return false;
+    }
+    out->clear();
+    for (pir::Attribute item : array.AsVector()) {
+      if (auto i32 = item.dyn_cast<pir::Int32Attribute>()) {
+        out->push_back(i32.data());
+      } else if (auto i64 = item.dyn_cast<pir::Int64Attribute>()) {
+        out->push_back(i64.data());
+      } else {
+        return false;
+      }
+    }
+    return true;
+  }
+  double scalar = 0.0;
+  if (!ConstantScalarValue(value, &scalar)) {
+    return false;
+  }
+  out->assign(1, static_cast<int64_t>(scalar));
+  return true;
+}
+
+// Integer tensors produced by pd_op.full / pd_op.full_int_array are
+// compile-time metadata (concat's axis, slice's starts/ends): folding them
+// keeps them out of the program args, which are data buffers.
+inline bool IsIntConstantTensor(pir::Value value) {
   if (!value || !value.type()) {
     return false;
   }
-  double ignored = 0.0;
-  if (!ConstantScalarValue(value, &ignored)) {
+  std::vector<int64_t> dims;
+  std::string elem;
+  if (!ValueInfo(value, &dims, &elem)) {
     return false;
   }
-  auto dense = value.type().dyn_cast<pir::DenseTensorType>();
-  if (!dense || Product(DimsOf(dense)) != 1) {
+  if (elem != "i32" && elem != "i64") {
     return false;
   }
-  const phi::DataType dtype =
-      paddle::dialect::TransToPhiDataType(dense.dtype());
-  return dtype == phi::DataType::INT32 || dtype == phi::DataType::INT64;
+  std::vector<int64_t> ignored;
+  return ConstantIntVector(value, &ignored);
 }
 
 inline int64_t Product(const std::vector<int64_t>& dims) {
@@ -651,6 +686,135 @@ inline bool EmitOp(Emitter* e, pir::Operation* op, std::string* error) {
     e->body += "    " + out_name + " = stablehlo.maximum " +
                BroadcastTo(e, x, dims, out_dims) + ", " + zero + " : " + type +
                "\n";
+    finish(out_name);
+    return true;
+  }
+
+  // reshape / squeeze / unsqueeze only move elements around: infermeta has
+  // already resolved the target shape, so one reshape is enough.
+  if (name == "pd_op.reshape" || name == "pd_op.squeeze" ||
+      name == "pd_op.unsqueeze") {
+    std::string x;
+    std::vector<int64_t> dims;
+    if (!operand(0, &x, &dims)) {
+      *error = name + ": operand is not an emitted value";
+      return false;
+    }
+    if (Product(dims) != Product(out_dims)) {
+      *error = name + ": element count changes, not a pure reshape";
+      return false;
+    }
+    if (dims == out_dims) {
+      finish(x);
+      return true;
+    }
+    e->body += "    " + out_name + " = stablehlo.reshape " + x + " : (" +
+               pxla::TensorType(dims, e->elem().c_str()) + ") -> " +
+               pxla::TensorType(out_dims, e->elem().c_str()) + "\n";
+    finish(out_name);
+    return true;
+  }
+
+  if (name == "pd_op.slice") {
+    std::string x;
+    std::vector<int64_t> dims;
+    if (!operand(0, &x, &dims)) {
+      *error = name + ": operand is not an emitted value";
+      return false;
+    }
+    const size_t rank = dims.size();
+    std::vector<int64_t> starts;
+    std::vector<int64_t> ends;
+    if (!ConstantIntVector(op->operand_source(1), &starts) ||
+        !ConstantIntVector(op->operand_source(2), &ends)) {
+      *error = name + ": starts/ends are not compile-time constants";
+      return false;
+    }
+    std::vector<int64_t> axes;
+    if (!AttrIntArray(op, "axes", &axes)) {
+      *error = name + ": axes is not an integer array attribute";
+      return false;
+    }
+    if (axes.empty()) {
+      for (size_t i = 0; i < rank; ++i) {
+        axes.push_back(static_cast<int64_t>(i));
+      }
+    }
+    if (starts.size() != axes.size() || ends.size() != axes.size()) {
+      *error = name + ": starts/ends/axes disagree in length";
+      return false;
+    }
+    std::vector<int64_t> start(rank, 0);
+    std::vector<int64_t> limit = dims;
+    std::vector<int64_t> stride(rank, 1);
+    for (size_t i = 0; i < axes.size(); ++i) {
+      int64_t axis = axes[i];
+      if (axis < 0) {
+        axis += static_cast<int64_t>(rank);
+      }
+      if (axis < 0 || axis >= static_cast<int64_t>(rank)) {
+        *error = name + ": invalid axis";
+        return false;
+      }
+      const int64_t size = dims[axis];
+      // Paddle uses Python slice semantics: negative bounds count from the
+      // end, and every bound is clamped into [0, size].
+      int64_t begin = starts[i] < 0 ? starts[i] + size : starts[i];
+      int64_t end = ends[i] < 0 ? ends[i] + size : ends[i];
+      begin = std::max<int64_t>(0, std::min(begin, size));
+      end = std::max(begin, std::min(end, size));
+      start[axis] = begin;
+      limit[axis] = end;
+    }
+    std::string ranges;
+    std::vector<int64_t> sliced_dims;
+    for (size_t i = 0; i < rank; ++i) {
+      if (i != 0) {
+        ranges += ", ";
+      }
+      ranges += std::to_string(start[i]) + ":" + std::to_string(limit[i]) +
+                ":" + std::to_string(stride[i]);
+      sliced_dims.push_back(limit[i] - start[i]);
+    }
+    // decrease_axis drops the sliced dimension entirely (Paddle squeezes it),
+    // so the HLO slice keeps it and the reshape below removes it.
+    std::vector<int64_t> decrease;
+    if (op->HasAttribute("decrease_axis") &&
+        !AttrIntArray(op, "decrease_axis", &decrease)) {
+      *error = name + ": decrease_axis is not an integer array attribute";
+      return false;
+    }
+    std::string sliced = e->New();
+    e->body += "    " + sliced + " = stablehlo.slice " + x + " [" + ranges +
+               "] : (" + pxla::TensorType(dims, e->elem().c_str()) +
+               ") -> " + pxla::TensorType(sliced_dims, e->elem().c_str()) +
+               "\n";
+    if (decrease.empty() && sliced_dims == out_dims) {
+      finish(sliced);
+      return true;
+    }
+    std::vector<int64_t> kept;
+    for (size_t i = 0; i < sliced_dims.size(); ++i) {
+      bool drop = false;
+      for (int64_t axis : decrease) {
+        if (axis < 0) {
+          axis += static_cast<int64_t>(sliced_dims.size());
+        }
+        if (axis == static_cast<int64_t>(i)) {
+          drop = true;
+        }
+      }
+      if (!drop) {
+        kept.push_back(sliced_dims[i]);
+      }
+    }
+    if (kept != out_dims) {
+      *error = name + ": result shape does not match the slice";
+      return false;
+    }
+    e->body += "    " + out_name + " = stablehlo.reshape " + sliced + " : (" +
+               pxla::TensorType(sliced_dims, e->elem().c_str()) + ") -> " +
+               pxla::TensorType(out_dims, e->elem().c_str()) + "\n";
     finish(out_name);
     return true;
   }

@@ -543,9 +543,9 @@ class TpuReplaceWithEngineOpPattern
         if (!value || !value.type()) continue;
         if (op_set.count(value.defining_op())) continue;
         if (visited.count(value)) continue;
-        // Compile-time integer scalars (concat axis) stay out of the program
-        // args; the emitter reads them from the producing pd_op.full.
-        if (tpu_engine::IsIntScalarConstant(value)) continue;
+        // Compile-time integer tensors (concat axis, slice starts/ends) stay
+        // out of the program args; the emitter reads them from the producer.
+        if (tpu_engine::IsIntConstantTensor(value)) continue;
         visited.insert(value);
         // builtin.group only accepts a flat vector of dense tensors, so a
         // packed operand list (concat's inputs) is unpacked here.
