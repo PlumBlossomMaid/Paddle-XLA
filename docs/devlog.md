@@ -940,3 +940,19 @@ engine 输出 value 的类型。
 验证：`tests/test_engine.py` 增至 16 例，新增 `split`（三段切分后相加）、`mean`
 （最后一轴）、`mean_keepdim`（axis=[1] + keepdim，走 reshape 分支），误差 1.5e-08 /
 3.0e-08 / 0，其余用例不变，全套 PASS。
+
+### 测试统一改用 pytest
+
+`tests/test_engine.py` 改写成标准 pytest：用例表变成
+`@pytest.mark.parametrize("case", ...)`，两条断言各成一个测试
+（`test_fused_matches_numpy`、`test_fused_matches_per_op`），设备不可用时由
+module 级 fixture `pytest.skip`。`CUSTOM_DEVICE_ROOT=... python -m pytest tests -q`
+在本容器是 `24 passed`（16 个用例 + 8 个带逐算子对照的），耗时约 4 秒。
+
+CI 的 `build-plugin` 作业多了一步 `pytest tests -q`：没有 TPU 时 `num_devices()`
+返回 0（`device_utils` 里把 `CDLL` 的 `OSError` 也当成 0，避免"插件没编出来"
+被误报成失败），测试自己跳过——但导入、flag 名、helper 签名这些错还是能在 CI 抓到。
+
+`test_ops.py` / `test_mlp.py` / `test_devices.py` 仍是 `main()` 脚本（都带
+`if __name__ == "__main__"` 守卫，pytest 收集时只 import 不执行），后续按同一风格
+迁移。

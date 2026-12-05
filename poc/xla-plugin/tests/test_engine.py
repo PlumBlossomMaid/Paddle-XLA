@@ -1,7 +1,7 @@
 """Custom Engine end-to-end test: fused subgraph vs per-op kernels.
 
 Usage:
-    CUSTOM_DEVICE_ROOT=$(dirname $PWD) python3 tests/test_engine.py
+    CUSTOM_DEVICE_ROOT=$(dirname $PWD) python3 -m pytest tests/test_engine.py
 
 For each case, builds the same static program twice: once with the engine
 passes off (per-op kernels) and once with them on (one tpu engine op). Checks
@@ -10,11 +10,11 @@ timing ratio. Exits non-zero on mismatch.
 """
 
 import math
-import sys
 import time
 
 import numpy as np
 import paddle
+import pytest
 
 from device_utils import num_devices
 
@@ -301,75 +301,37 @@ def run_once(case, enabled, feed, warmup=3, iterations=20):
     return [np.asarray(item) for item in result], elapsed / iterations
 
 
-def main():
+@pytest.fixture(scope="module")
+def device():
     if num_devices() < 1:
-        print("SKIP test_engine: no TPU device visible")
-        print("\nRESULT: PASS")
-        return 0
-    rng = np.random.default_rng(0)
+        pytest.skip("no TPU device visible")
     paddle.enable_static()
+    return None
 
-    failures = 0
-    for case, shapes in CASES.items():
-        feed = make_feed(case, rng)
-        expected = expected_output(case, feed)
 
-        fused_only = shapes.get("fused_only", False)
-        per_op = per_op_time = None
-        if not fused_only:
-            per_op, per_op_time = run_once(case, False, feed)
-        fused, fused_time = run_once(case, True, feed)
+@pytest.mark.parametrize("case", list(CASES))
+def test_fused_matches_numpy(device, case):
+    rng = np.random.default_rng(0)
+    feed = make_feed(case, rng)
+    expected = expected_output(case, feed)
+    fused, _ = run_once(case, True, feed)
+    assert len(fused) == len(expected), "output count mismatch"
+    error = max(
+        float(np.max(np.abs(a - b))) for a, b in zip(fused, expected)
+    )
+    assert error <= 1e-4, f"{case}: fused vs numpy max abs error {error:.3e}"
 
-        if len(expected) != len(fused) or (
-            per_op is not None and len(expected) != len(per_op)
-        ):
-            print(f"FAIL {case}: output count mismatch")
-            failures += 1
-            continue
-        per_op_err = None
-        if per_op is not None:
-            per_op_err = max(
-                float(np.max(np.abs(a - b))) for a, b in zip(per_op, expected)
-            )
-        fused_err = max(
-            float(np.max(np.abs(a - b))) for a, b in zip(fused, expected)
+
+@pytest.mark.parametrize(
+    "case", [name for name in CASES if not CASES[name].get("fused_only")]
+)
+def test_fused_matches_per_op(device, case):
+    rng = np.random.default_rng(0)
+    feed = make_feed(case, rng)
+    per_op, _ = run_once(case, False, feed)
+    fused, _ = run_once(case, True, feed)
+    assert len(fused) == len(per_op), "output count mismatch"
+    for a, b in zip(fused, per_op):
+        assert np.allclose(a, b, atol=1e-5, rtol=1e-5), (
+            f"{case}: fused differs from per-op path"
         )
-        print(f"{case}  {shapes}")
-        if per_op_err is not None:
-            print(f"     per-op  max abs error = {per_op_err:.3e}")
-        else:
-            print("     per-op  skipped (no per-op kernel for this op)")
-        print(f"     fused   max abs error = {fused_err:.3e}")
-        if per_op_time is not None:
-            print(
-                "     timing  per-op = {:.3f} ms, fused = {:.3f} ms, "
-                "speedup = {:.2f}x".format(
-                    per_op_time * 1e3, fused_time * 1e3, per_op_time / fused_time
-                )
-            )
-        else:
-            print(f"     timing  fused = {fused_time * 1e3:.3f} ms")
-        if per_op_err is not None and per_op_err > 1e-4:
-            print(f"FAIL {case}: per-op path max abs error {per_op_err:.3e}")
-            failures += 1
-        if fused_err > 1e-4:
-            print(f"FAIL {case}: fused path max abs error {fused_err:.3e}")
-            failures += 1
-        if per_op is not None and any(
-            not np.allclose(a, b, atol=1e-5, rtol=1e-5)
-            for a, b in zip(fused, per_op)
-        ):
-            print(f"FAIL {case}: fused result differs from per-op result")
-            failures += 1
-
-    if failures:
-        print("\nRESULT: FAIL")
-        return 1
-    print("OK   fused result matches numpy in every case")
-    print("OK   fused path matches per-op path in every case")
-    print("\nRESULT: PASS")
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

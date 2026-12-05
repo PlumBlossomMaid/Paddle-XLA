@@ -18,8 +18,11 @@ def _plugin_path():
 
 
 def num_devices():
-    """Number of devices visible to the PJRT client."""
-    lib = ctypes.CDLL(_plugin_path())
+    """Number of devices visible to the PJRT client (0 when unusable)."""
+    try:
+        lib = ctypes.CDLL(_plugin_path())
+    except OSError:
+        return 0  # not built here (CI), so tests skip instead of failing
     lib.pxla_tpu_device_count.restype = ctypes.c_int
     return lib.pxla_tpu_device_count()
 
