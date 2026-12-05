@@ -51,6 +51,7 @@ g++ -std=c++17 -O2 -shared -fPIC \
   "$HERE/kernels/gelu_kernel.cc" \
   "$HERE/kernels/layer_norm_kernel.cc" \
   "$HERE/kernels/contiguous_kernel.cc" \
+  "$HERE/kernels/cast_kernel.cc" \
   "$HERE/kernels/memcpy_kernel.cc" \
   "$HERE/engine/tpu_passes.cc" \
   "$HERE/engine/engine_op.cc" \

@@ -801,4 +801,20 @@ inline std::string BuildRelu(const std::vector<int64_t>& dims,
   return mlir;
 }
 
+// Element-wise type conversion; used by the per-op cast kernel and by the
+// `pd_op.cast` emitter inside a fused region.
+inline std::string BuildConvert(const std::vector<int64_t>& dims,
+                                const char* src_elem,
+                                const char* dst_elem) {
+  const std::string src = TensorType(dims, src_elem);
+  const std::string dst = TensorType(dims, dst_elem);
+  std::string mlir =
+      "module {\n  func.func @main(%arg0: " + src + ") -> " + dst + " {\n";
+  // Operand types are parenthesised (function-type form), matching what the
+  // in-region emitter writes; the bare form does not parse here.
+  mlir += "    %0 = stablehlo.convert %arg0 : (" + src + ") -> " + dst + "\n";
+  mlir += "    return %0 : " + dst + "\n  }\n}\n";
+  return mlir;
+}
+
 }  // namespace pxla

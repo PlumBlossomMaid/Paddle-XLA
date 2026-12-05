@@ -91,12 +91,10 @@ CASES = {
         "fused_only": True,
         "x_dtype": "int64",
     },
-    # NOTE: matmul+add -> cast to f64 fuses and emits correct StableHLO, but
-    # the lowered var is still f32. Retyping the region's yielded value to the
-    # engine's output type does not reach the var the instruction allocates
-    # (the value reports f64 at execute, the tensor stays f32), so execute
-    # refuses it with the size guard. Still open.
-    # "cast_out": {...}
+    # matmul+add -> cast to f64: the widening cast stays out of the region
+    # (its var would be typed from the arithmetic inside), so matmul+add fuse
+    # and the per-op cast kernel produces the f64 result.
+    "cast_out": {"x": [16, 8], "y": [8, 8], "b": [8], "kind": "cast_out"},
     # concat whose axis is a runtime tensor: the output shape is dynamic, so
     # nothing can be emitted. The extract pass must skip the group and let the
     # per-op concat kernel run; before the pre-check the group survived and

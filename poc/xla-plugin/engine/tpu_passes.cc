@@ -28,9 +28,11 @@
 #include <vector>
 
 #include "engine/hlo_from_pir.h"
+#include "paddle/fluid/pir/dialect/operator/utils/utils.h"
 #include "paddle/fluid/pir/transforms/sub_graph_detector.h"
 #include "paddle/pir/include/core/builtin_attribute.h"
 #include "paddle/pir/include/core/builtin_op.h"
+#include "paddle/pir/include/core/builtin_type.h"
 #include "paddle/pir/include/core/operation.h"
 #include "paddle/pir/include/pass/pass.h"
 #include "paddle/pir/include/pass/pass_registry.h"
@@ -64,6 +66,39 @@ bool IsSupportedName(const std::string &name) {
          name == "pd_op.mean";
 }
 
+int ElemWidth(const pir::Type &type) {
+  auto dense = type.dyn_cast<pir::DenseTensorType>();
+  if (!dense) {
+    return 0;
+  }
+  switch (paddle::dialect::TransToPhiDataType(dense.dtype())) {
+    case phi::DataType::FLOAT64:
+    case phi::DataType::INT64:
+      return 8;
+    case phi::DataType::FLOAT32:
+    case phi::DataType::INT32:
+      return 4;
+    case phi::DataType::FLOAT16:
+    case phi::DataType::BFLOAT16:
+      return 2;
+    default:
+      return 0;
+  }
+}
+
+// A cast that widens the element type stays out of fused regions.
+// pd_op_to_kernel_pass retypes a region-final cast from its input, so the var
+// execute would adopt into is narrower than the buffer the emitted HLO
+// returns. The per-op cast kernel handles these instead.
+bool IsWideningCast(const pir::Operation &op) {
+  if (op.name() != "pd_op.cast" || op.num_operands() < 1 ||
+      op.num_results() < 1) {
+    return false;
+  }
+  return ElemWidth(op.result(0).type()) >
+         ElemWidth(op.operand_source(0).type());
+}
+
 class TpuOpMarkerPass : public pir::Pass {
  public:
   TpuOpMarkerPass() : pir::Pass("tpu_op_marker_pass", /*opt_level=*/1) {}
@@ -72,7 +107,7 @@ class TpuOpMarkerPass : public pir::Pass {
     auto module_op = op->dyn_cast<pir::ModuleOp>();
     size_t marked = 0;
     for (auto &inner : module_op.block()) {
-      if (IsSupportedName(inner.name())) {
+      if (IsSupportedName(inner.name()) && !IsWideningCast(inner)) {
         inner.set_attribute(
             kCanRunTpuAttr,
             pir::BoolAttribute::get(pir::IrContext::Instance(), true));
