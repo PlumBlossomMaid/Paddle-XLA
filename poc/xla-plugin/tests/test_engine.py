@@ -306,7 +306,9 @@ def device():
     if num_devices() < 1:
         pytest.skip("no TPU device visible")
     paddle.enable_static()
-    return None
+    yield None
+    # Static mode is global; leaving it on breaks later dygraph tests.
+    paddle.disable_static()
 
 
 @pytest.mark.parametrize("case", list(CASES))

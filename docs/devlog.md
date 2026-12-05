@@ -956,3 +956,16 @@ CI 的 `build-plugin` 作业多了一步 `pytest tests -q`：没有 TPU 时 `num
 `test_ops.py` / `test_mlp.py` / `test_devices.py` 仍是 `main()` 脚本（都带
 `if __name__ == "__main__"` 守卫，pytest 收集时只 import 不执行），后续按同一风格
 迁移。
+
+全部测试套件改完：`test_ops.py` / `test_mlp.py` / `test_devices.py` 也从 `main()` 脚本
+迁到 pytest（用例级 `assert`、`parametrize` 化的 conv1d / softmax 轴 / layer_norm 轴）。
+本容器 `python -m pytest tests -q` 是 `46 passed, 1 skipped`（跳过的是多设备集合通信），
+约 6 秒。
+
+踩到一个只有"套件一起跑"才暴露的坑：`test_engine.py` 需要 `paddle.enable_static()`，
+而静态模式是**全局**的，module fixture 结束后不关掉，后面 dygraph 的 `test_ops`
+就会报 `'numpy' only can be called in dygraph mode`。修法：engine 的 fixture 用
+`yield` + 收尾 `paddle.disable_static()`，dygraph 套件的 fixture 里也先
+`paddle.disable_static()` 兜底。
+
+`scripts/setup_colab.sh`、`build.sh` 的提示、README 的运行方式都改成 `pytest tests -q`。

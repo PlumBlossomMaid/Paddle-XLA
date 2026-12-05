@@ -119,7 +119,7 @@ Paddle-XLA/
 │       ├── precision.*         # matmul 精度档位
 │       ├── kernels/            # add / matmul / memcpy
 │       ├── python/paddle_xla.py# 精度的 Python 接口（ctypes）
-│       └── tests/              # test_ops.py / test_mlp.py
+│       └── tests/              # pytest suites (test_ops / test_engine / test_mlp)
 ├── benchmarks/                 # 算力/带宽/编译开销基准与结果
 ├── references/
 │   ├── upstream.md             # 参考仓库 + 固定 commit
@@ -153,7 +153,7 @@ CUSTOM_DEVICE_ROOT=$(pwd) python load_check.py
 
 ~~~bash
 bash poc/xla-plugin/build.sh
-cd poc/xla-plugin && CUSTOM_DEVICE_ROOT=$(pwd) python3 tests/test_ops.py
+cd poc/xla-plugin && CUSTOM_DEVICE_ROOT=$(pwd) python3 -m pytest tests -q
 # 期望输出 RESULT: PASS
 ~~~
 

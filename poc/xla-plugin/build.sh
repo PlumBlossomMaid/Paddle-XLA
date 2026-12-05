@@ -61,4 +61,4 @@ g++ -std=c++17 -O2 -shared -fPIC \
   -ldl
 
 echo "built: $HERE/libpaddle-custom-tpu.so"
-echo "next:  CUSTOM_DEVICE_ROOT=$HERE python3 $HERE/tests/test_ops.py"
+echo "next:  CUSTOM_DEVICE_ROOT=$HERE python3 -m pytest $HERE/tests -q"

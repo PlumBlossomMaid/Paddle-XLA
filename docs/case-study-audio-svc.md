@@ -108,7 +108,7 @@ f(jnp.ones((64, 1024), jnp.float32)).block_until_ready()
 ## 7. 如果要把这条路线走完，缺的不是算子而是"验收方法"
 
 音频项目最容易失败的环节不是"算子没实现"，而是"实现了但数值不对"。
-建议沿用本仓库 `tests/test_mlp.py` 的做法：**CPU 训练权重 → TPU 推理 → 逐层对比**，
+建议沿用本仓库 `tests/test_mlp.py`（pytest）的做法：**CPU 训练权重 → TPU 推理 → 逐层对比**，
 把每一段的误差预算写死（例如声码器 max abs err < 1e-4），再谈性能。
 
 ## 8. 附：声码器训练（NSF-HiFiGAN 类）单独评估

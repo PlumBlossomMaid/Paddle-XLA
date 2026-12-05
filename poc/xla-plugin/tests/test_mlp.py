@@ -1,7 +1,7 @@
 """MLP forward pass on TPU: matmul + broadcast add + relu + matmul + add.
 
 Usage:
-    CUSTOM_DEVICE_ROOT=$(dirname $PWD) python3 tests/test_mlp.py
+    CUSTOM_DEVICE_ROOT=$(dirname $PWD) python3 -m pytest tests/test_mlp.py -q
 
 Uses non-square shapes on purpose: square matrices mask transposed device
 layouts (a lesson learned the hard way).
@@ -13,12 +13,23 @@ import time
 
 import numpy as np
 import paddle
+import pytest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from device_utils import num_devices  # noqa: E402
 
 
-def main():
+@pytest.fixture(scope="module", autouse=True)
+def device():
+    if num_devices() < 1:
+        pytest.skip("no TPU device visible")
+    paddle.disable_static()
     paddle.set_device("tpu")
+    return paddle.get_device()
+
+
+def test_mlp_forward():
     rng = np.random.default_rng(0)
 
     batch, in_dim, hidden, out_dim = 8, 16, 32, 4
@@ -39,10 +50,9 @@ def main():
         return paddle.add(paddle.matmul(h, w2), b2)
 
     out = forward().numpy()
-
     ref = np.maximum(x_np.astype("float64") @ w1_np + b1_np, 0.0) @ w2_np + b2_np
     err = float(np.max(np.abs(out - ref)))
-    print(f"MLP {batch}x{in_dim}->{hidden}->{out_dim}  max abs err = {err:.3e}")
+    assert err < 1e-2, f"MLP max abs err {err:.3e}"
 
     start = time.perf_counter()
     iters = 20
@@ -50,11 +60,3 @@ def main():
         forward().numpy()
     per_iter = (time.perf_counter() - start) / iters * 1e3
     print(f"forward latency = {per_iter:.3f} ms/iter (5 ops, sync per iteration)")
-
-    ok = err < 1e-2
-    print("RESULT:", "PASS" if ok else "FAIL")
-    return 0 if ok else 1
-
-
-if __name__ == "__main__":
-    sys.exit(main())
