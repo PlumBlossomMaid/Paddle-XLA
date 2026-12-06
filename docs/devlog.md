@@ -1175,3 +1175,25 @@ batch 4×16×16、f32，同一份权重跑两条路径（稳态 20 次迭代）�
   Paddle 3.x 喜欢把标量参数放在操作数里，写发射器前先打印 `op.attrs()` 与 `op.operands_source()`。
 - `bias_after_scale=False`（先加后乘）直接拒绝融合，避免写错语义。
 - 用例 `scale_floor`：`relu(floor(x) * 2 + 0.5)`，`tests/test_engine.py` **45 passed**。
+
+## 2026-12-06（五）compare / where 进融合区
+
+`pd_op.greater_than` / `less_than` / `equal` 与 `pd_op.where` 现在都在发射器里：
+
+- compare 的结果是 **i1 张量**，只被 `where` 消费、从不出现在 region 边界上。正因如此
+  `ValueInfo()`（要求元素类型在 ElemOf 表里）不能用来取它的形状，这里改成
+  `result(0).type().dyn_cast<pir::DenseTensorType>()` + `DimsOf()`，并把 `e->elems[value]` 记成 `i1`。
+- 两个可以在文件内验证的拼写：
+  ```text
+  %0 = "stablehlo.compare"(%a, %b) {comparison_direction = #stablehlo<comparison_direction GT>,
+                                   compare_type = #stablehlo<comparison_type FLOAT>}
+        : (tensor<4x6xf32>, tensor<4x6xf32>) -> tensor<4x6xi1>
+  %1 = stablehlo.select %0, %a, %b : (tensor<4x6xi1>, tensor<4x6xf32>, tensor<4x6xf32>) -> tensor<4x6xf32>
+  ```
+  compare 用**通用引号形式**（带 `#stablehlo<comparison_direction ...>`）；但 select 必须用
+  自定义汇编形式并且操作数类型要加括号 `: (cond, x, y) -> T`——写成
+  `: tensor<..xi1>, tensor<..>, tensor<..>` 会报 `expected functional type or list of two types`。
+- `where` 的三路操作数各自广播到结果形状（cond 用 i1 广播、值用 region 的元素类型广播）。
+
+用例 `where`：`relu(where(x > y, x, y * 0.5))`，compare + scale + where + relu 一个 region。
+`tests/test_engine.py` **46 passed**，本地 CI **68 passed, 1 skipped**。

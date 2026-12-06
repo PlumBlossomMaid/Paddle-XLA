@@ -729,6 +729,119 @@ inline bool EmitSplit(Emitter* e, pir::Operation* op, std::string* error) {
 inline bool AttrString(pir::Operation* op, const char* name, std::string* out);
 inline const std::string& NameOf(Emitter* e, pir::Value value);
 
+// Broadcasts a value to `out_dims` keeping its own element type; needed
+// because compare produces i1 while the region works in its float type.
+inline std::string BroadcastTyped(Emitter* e,
+                                  const std::string& name,
+                                  const std::vector<int64_t>& in_dims,
+                                  const std::vector<int64_t>& out_dims,
+                                  const char* elem) {
+  if (in_dims == out_dims) {
+    return name;
+  }
+  std::string axes;
+  const size_t offset = out_dims.size() - in_dims.size();
+  for (size_t i = 0; i < in_dims.size(); ++i) {
+    if (i != 0) {
+      axes += ", ";
+    }
+    axes += std::to_string(offset + i);
+  }
+  const std::string out = e->New();
+  e->body += "    " + out + " = stablehlo.broadcast_in_dim " + name +
+             ", dims = [" + axes + "] : (" + pxla::TensorType(in_dims, elem) +
+             ") -> " + pxla::TensorType(out_dims, elem) + "\n";
+  return out;
+}
+
+// pd_op.greater_than / less_than / equal produce an i1 tensor that only
+// pd_op.where consumes, so the value lives in the region without ever being a
+// boundary tensor (ValueInfo would reject i1 as an element type).
+inline bool EmitCompare(Emitter* e,
+                        pir::Operation* op,
+                        std::string* error,
+                        const char* direction) {
+  const std::string name = op->name();
+  auto dense = op->result(0).type().dyn_cast<pir::DenseTensorType>();
+  if (!dense || op->num_operands() < 2) {
+    *error = name + ": unsupported result type";
+    return false;
+  }
+  const std::vector<int64_t> out_dims = DimsOf(dense);
+  std::string lhs;
+  std::string rhs;
+  std::vector<int64_t> lhs_dims;
+  std::vector<int64_t> rhs_dims;
+  std::string lhs_elem;
+  std::string rhs_elem;
+  if (NameOf(e, op->operand_source(0)).empty() ||
+      NameOf(e, op->operand_source(1)).empty() ||
+      !ValueInfo(op->operand_source(0), &lhs_dims, &lhs_elem) ||
+      !ValueInfo(op->operand_source(1), &rhs_dims, &rhs_elem) ||
+      lhs_elem != e->elem() || rhs_elem != e->elem()) {
+    *error = name + ": operands are not emitted values of the region type";
+    return false;
+  }
+  lhs = NameOf(e, op->operand_source(0));
+  rhs = NameOf(e, op->operand_source(1));
+  const std::string a =
+      BroadcastTyped(e, lhs, lhs_dims, out_dims, e->elem().c_str());
+  const std::string b =
+      BroadcastTyped(e, rhs, rhs_dims, out_dims, e->elem().c_str());
+  const std::string out = e->New();
+  e->body += "    " + out + " = \"stablehlo.compare\"(" + a + ", " + b +
+             ") {comparison_direction = #stablehlo<comparison_direction " +
+             direction + ">, compare_type = #stablehlo<comparison_type FLOAT>} "
+             ": (" + pxla::TensorType(out_dims, e->elem().c_str()) + ", " +
+             pxla::TensorType(out_dims, e->elem().c_str()) + ") -> " +
+             pxla::TensorType(out_dims, "i1") + "\n";
+  e->names[op->result(0)] = out;
+  e->elems[op->result(0)] = "i1";
+  return true;
+}
+
+// pd_op.where(cond, x, y) selects x where cond is true. All three are
+// broadcast to the result shape.
+inline bool EmitWhere(Emitter* e, pir::Operation* op, std::string* error) {
+  const std::string name = op->name();
+  if (op->num_operands() < 3 || op->num_results() < 1) {
+    *error = name + ": unexpected operand count";
+    return false;
+  }
+  std::vector<int64_t> out_dims;
+  std::string elem;
+  if (!ValueInfo(op->result(0), &out_dims, &elem) || elem != e->elem()) {
+    *error = name + ": unsupported result type";
+    return false;
+  }
+  const std::string& cond = NameOf(e, op->operand_source(0));
+  const std::string& x = NameOf(e, op->operand_source(1));
+  const std::string& y = NameOf(e, op->operand_source(2));
+  if (cond.empty() || x.empty() || y.empty()) {
+    *error = name + ": operand is not an emitted value";
+    return false;
+  }
+  auto dims_of = [&](pir::Value value) {
+    auto dense = value.type().dyn_cast<pir::DenseTensorType>();
+    return dense ? DimsOf(dense) : std::vector<int64_t>{};
+  };
+  const std::string c =
+      BroadcastTyped(e, cond, dims_of(op->operand_source(0)), out_dims, "i1");
+  const std::string a =
+      BroadcastTyped(e, x, dims_of(op->operand_source(1)), out_dims,
+                     e->elem().c_str());
+  const std::string b =
+      BroadcastTyped(e, y, dims_of(op->operand_source(2)), out_dims,
+                     e->elem().c_str());
+  const std::string out = e->New();
+  const std::string type = pxla::TensorType(out_dims, e->elem().c_str());
+  e->body += "    " + out + " = stablehlo.select " + c + ", " + a + ", " + b +
+             " : (" + pxla::TensorType(out_dims, "i1") + ", " + type + ", " +
+             type + ") -> " + type + "\n";
+  e->names[op->result(0)] = out;
+  return true;
+}
+
 // One reduce_window over the spatial axes; used by max/avg pooling.
 inline std::string EmitReduceWindow(Emitter* e,
                                     const std::string& value,
@@ -1243,6 +1356,18 @@ inline bool EmitOp(Emitter* e, pir::Operation* op, std::string* error) {
   }
   if (name == "pd_op.pool2d") {
     return EmitPool(e, op, error);
+  }
+  if (name == "pd_op.greater_than") {
+    return EmitCompare(e, op, error, "GT");
+  }
+  if (name == "pd_op.less_than") {
+    return EmitCompare(e, op, error, "LT");
+  }
+  if (name == "pd_op.equal") {
+    return EmitCompare(e, op, error, "EQ");
+  }
+  if (name == "pd_op.where") {
+    return EmitWhere(e, op, error);
   }
   if (name == "pd_op.mean") {
     return EmitReduce(e, op, error, /*average=*/true);

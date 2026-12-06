@@ -161,6 +161,9 @@ CASES = {
         "kind": "avg_pool_exclusive",
         "fused_only": True,
     },
+    # where(greater_than(x, y), x, y*0.5) + relu: compare produces i1 inside
+    # the region, which never crosses the boundary.
+    "where": {"x": [4, 6], "y": [4, 6], "kind": "where", "fused_only": True},
     # scale (x*2 + 0.5) and floor in one region.
     "scale_floor": {"x": [4, 6], "kind": "scale_floor"},
     # sum over axis 1 with keepdim: same reduce machinery as mean, no divide.
@@ -222,6 +225,10 @@ def build_program(case):
             )
         elif shapes.get("kind") == "avg_pool_exclusive":
             out = paddle.nn.functional.avg_pool2d(x, 2, 2, padding=1)
+        elif shapes.get("kind") == "where":
+            y = paddle.static.data("y", shapes["y"], "float32")
+            mask = paddle.greater_than(x, y)
+            out = relu(paddle.where(mask, x, y * 0.5))
         elif shapes.get("kind") == "scale_floor":
             out = relu(paddle.scale(paddle.floor(x), 2.0, 0.5))
         elif shapes.get("kind") == "sum":
@@ -389,6 +396,9 @@ def expected_output(case, feed):
             ones, (2, 2), (2, 3)
         )[:, :, ::2, ::2].sum(axis=(-2, -1))
         return [sums / counts]
+    if kind == "where":
+        picked = np.where(feed["x"] > feed["y"], feed["x"], feed["y"] * 0.5)
+        return [np.maximum(picked, 0)]
     if kind == "scale_floor":
         return [np.maximum(np.floor(feed["x"]) * 2.0 + 0.5, 0)]
     if kind == "sum":

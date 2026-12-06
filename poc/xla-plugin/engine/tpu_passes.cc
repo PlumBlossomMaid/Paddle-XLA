@@ -71,7 +71,9 @@ bool IsSupportedName(const std::string &name) {
          name == "pd_op.expand" || name == "pd_op.sigmoid" ||
          name == "pd_op.divide" || name == "pd_op.conv2d" ||
          name == "pd_op.sum" || name == "pd_op.pool2d" ||
-         name == "pd_op.scale" || name == "pd_op.floor";
+         name == "pd_op.scale" || name == "pd_op.floor" ||
+         name == "pd_op.greater_than" || name == "pd_op.less_than" ||
+         name == "pd_op.equal" || name == "pd_op.where";
 }
 
 int ElemWidth(const pir::Type &type) {
