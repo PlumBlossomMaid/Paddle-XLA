@@ -1056,7 +1056,9 @@ inline bool EmitPool(Emitter* e, pir::Operation* op, std::string* error) {
 inline bool EmitReduce(Emitter* e,
                        pir::Operation* op,
                        std::string* error,
-                       bool average) {
+                       bool average,
+                       const char* reduce_op = "add",
+                       const char* init_literal = "0.0") {
   const std::string name = op->name();
   std::string x;
   std::vector<int64_t> dims;
@@ -1117,7 +1119,9 @@ inline bool EmitReduce(Emitter* e,
   for (size_t i = axes.size(); i > 0; --i) {
     const int axis = static_cast<int>(axes[i - 1]);
     std::vector<int64_t> reduced;
-    value = EmitReduceAxis(e, "add", "0.0", value, current, axis, &reduced);
+    value =
+        EmitReduceAxis(e, reduce_op, init_literal, value, current, axis,
+                       &reduced);
     current = reduced;
   }
   if (current.size() > out_dims.size() || current != out_dims) {
@@ -1374,6 +1378,12 @@ inline bool EmitOp(Emitter* e, pir::Operation* op, std::string* error) {
   }
   if (name == "pd_op.sum") {
     return EmitReduce(e, op, error, /*average=*/false);
+  }
+  if (name == "pd_op.max" || name == "pd_op.min") {
+    const bool is_max = name == "pd_op.max";
+    return EmitReduce(e, op, error, /*average=*/false,
+                      is_max ? "maximum" : "minimum",
+                      is_max ? "-3.4028235e+38" : "3.4028235e+38");
   }
   const size_t num_results = op->num_results();
   if (num_results != 1) {

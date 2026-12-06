@@ -1197,3 +1197,9 @@ batch 4×16×16、f32，同一份权重跑两条路径（稳态 20 次迭代）�
 
 用例 `where`：`relu(where(x > y, x, y * 0.5))`，compare + scale + where + relu 一个 region。
 `tests/test_engine.py` **46 passed**，本地 CI **68 passed, 1 skipped**。
+
+## 2026-12-06（六）reduce max / min
+
+`EmitReduce` 增加了 `reduce_op` / `init_literal` 两个参数，`pd_op.max` / `pd_op.min` 复用同一条
+逐轴 reduce 路径（`maximum` 配 `-3.4028235e+38`、`minimum` 配 `+3.4028235e+38`，同样避开 inf）。
+用例 `reduce_max`（axis=-1 + relu）。`tests/test_engine.py` **47 passed**，本地 CI **69 passed, 1 skipped**。

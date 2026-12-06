@@ -73,7 +73,8 @@ bool IsSupportedName(const std::string &name) {
          name == "pd_op.sum" || name == "pd_op.pool2d" ||
          name == "pd_op.scale" || name == "pd_op.floor" ||
          name == "pd_op.greater_than" || name == "pd_op.less_than" ||
-         name == "pd_op.equal" || name == "pd_op.where";
+         name == "pd_op.equal" || name == "pd_op.where" ||
+         name == "pd_op.max" || name == "pd_op.min";
 }
 
 int ElemWidth(const pir::Type &type) {
