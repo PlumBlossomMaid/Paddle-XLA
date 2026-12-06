@@ -1551,6 +1551,22 @@ inline bool EmitOp(Emitter* e, pir::Operation* op, std::string* error) {
     return true;
   }
 
+  // square(x) = x * x; StableHLO has no square op.
+  if (name == "pd_op.square") {
+    std::string x;
+    std::vector<int64_t> dims;
+    if (!operand(0, &x, &dims)) {
+      *error = name + ": operand is not an emitted value";
+      return false;
+    }
+    if (dims != out_dims) {
+      *error = name + ": changes the shape";
+      return false;
+    }
+    finish(EmitBinary(e, "multiply", x, dims, x, dims, out_dims));
+    return true;
+  }
+
   // erf lives only in the chlo dialect, and its syntax requires the result
   // type (the same reason the gelu emitter writes it out).
   if (name == "pd_op.erf") {

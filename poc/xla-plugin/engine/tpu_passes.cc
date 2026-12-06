@@ -76,7 +76,7 @@ bool IsSupportedName(const std::string &name) {
          name == "pd_op.equal" || name == "pd_op.where" ||
          name == "pd_op.max" || name == "pd_op.min" ||
          name == "pd_op.erf" || name == "pd_op.sin" ||
-         name == "pd_op.cos";
+         name == "pd_op.cos" || name == "pd_op.square";
 }
 
 int ElemWidth(const pir::Type &type) {

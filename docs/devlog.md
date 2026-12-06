@@ -1225,3 +1225,8 @@ batch 4×16×16、f32，同一份权重跑两条路径（稳态 20 次迭代）�
 
 下次可以试的两条路：① 把 reduce 的返回值改成 tuple（`"stablehlo.return"` 交一个 tuple，
 外面用 `stablehlo.get_tuple_element`）；② 直接用 `chlo.top_k` 拿 top-1 index，再 reshape。
+
+## 2026-12-06（九）square
+
+StableHLO 没有 square，发射器展开成 `x * x`（复用二元 multiply）。用例 `square`：
+`relu(x*x + |x|)`。`tests/test_engine.py` **50 passed**，本地 CI **72 passed, 1 skipped**。

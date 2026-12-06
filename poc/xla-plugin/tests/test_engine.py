@@ -161,6 +161,8 @@ CASES = {
         "kind": "avg_pool_exclusive",
         "fused_only": True,
     },
+    # square has no StableHLO op; the emitter multiplies the value by itself.
+    "square": {"x": [4, 6], "kind": "square", "fused_only": True},
     # erf/sin/cos: erf is chlo-only, sin/cos are direct renames.
     "erf_trig": {"x": [4, 6], "kind": "erf_trig"},
     # reduce max over the last axis (same reduce path as mean, init -FLT_MAX).
@@ -229,6 +231,8 @@ def build_program(case):
             )
         elif shapes.get("kind") == "avg_pool_exclusive":
             out = paddle.nn.functional.avg_pool2d(x, 2, 2, padding=1)
+        elif shapes.get("kind") == "square":
+            out = relu(paddle.square(x) + paddle.abs(x))
         elif shapes.get("kind") == "erf_trig":
             trig = paddle.sin(x) + paddle.cos(x)
             out = paddle.erf(trig)
@@ -405,6 +409,8 @@ def expected_output(case, feed):
             ones, (2, 2), (2, 3)
         )[:, :, ::2, ::2].sum(axis=(-2, -1))
         return [sums / counts]
+    if kind == "square":
+        return [np.maximum(feed["x"] ** 2 + np.abs(feed["x"]), 0)]
     if kind == "erf_trig":
         trig = np.sin(feed["x"]) + np.cos(feed["x"])
         return [_erf(trig)]
