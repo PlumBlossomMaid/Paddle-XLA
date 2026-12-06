@@ -1150,3 +1150,17 @@ kernel，所以是 fusion-only、只与 numpy 比对。`tests/test_engine.py` 43
 小坑：`EmitPool` 里的 `AttrString`/`NameOf` 定义在 conv 发射器旁边（文件后半段），
 pool 放在前面就得先写前向声明，否则编译期 `not declared in this scope`；
 `AttrString` 的返回值用了 `(void)` 消掉 `-Wunused-result`。
+
+## 2026-12-06（三）CNN 块实测：4 kernel → 1 Execute
+
+`examples/bench_cnn_block.py`：`conv2d(16→32, 3x3, pad 1) + reshape(bias) + add + relu`，
+batch 4×16×16、f32，同一份权重跑两条路径（稳态 20 次迭代）：
+
+| 路径 | 稳态 | 相对 |
+| --- | --- | --- |
+| 逐算子 4 个 kernel | 2.464 ms | 1.00x |
+| 融合 1 个 region | 1.132 ms | **2.18x** |
+
+两条路径最大绝对差 1.9e-05：conv 在 XLA 里换了算法（累加顺序不同），不是 bug；relu 边界会把
+这点差异放大到逐元素上，所以 CNN 用例的容差比 matmul 类（1e-6）宽。这个块现在也能继续往左右
+吃算子：左边接 max/avg pool、右边接 relu/gelu 都在同一个 region 里。
