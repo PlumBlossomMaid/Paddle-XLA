@@ -1164,3 +1164,14 @@ batch 4×16×16、f32，同一份权重跑两条路径（稳态 20 次迭代）�
 两条路径最大绝对差 1.9e-05：conv 在 XLA 里换了算法（累加顺序不同），不是 bug；relu 边界会把
 这点差异放大到逐元素上，所以 CNN 用例的容差比 matmul 类（1e-6）宽。这个块现在也能继续往左右
 吃算子：左边接 max/avg pool、右边接 relu/gelu 都在同一个 region 里。
+
+## 2026-12-06（四）scale / floor 发射器
+
+- `pd_op.floor` 只是改名表里加一条（`stablehlo.floor`）。
+- `pd_op.scale` 的参数分布和直觉不同：**系数是第二个操作数**（一个 `pd_op.full` 产出的 1 元素张量，
+  可在翻译期折叠成常量），只有 `bias` 和 `bias_after_scale` 是属性。第一版按属性读 `scale`，
+  默认值 1.0 静默生效，结果只在"floor(x) 非零"的位置差一个倍数——批次里第 0 行恰好都是
+  `floor=0`，所以前 6 个值看起来完全正确。教训：和 `pad` 的 fill value、`concat` 的 axis 一样，
+  Paddle 3.x 喜欢把标量参数放在操作数里，写发射器前先打印 `op.attrs()` 与 `op.operands_source()`。
+- `bias_after_scale=False`（先加后乘）直接拒绝融合，避免写错语义。
+- 用例 `scale_floor`：`relu(floor(x) * 2 + 0.5)`，`tests/test_engine.py` **45 passed**。

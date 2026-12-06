@@ -1353,7 +1353,7 @@ inline bool EmitOp(Emitter* e, pir::Operation* op, std::string* error) {
         {"pd_op.exp", "exponential"}, {"pd_op.sqrt", "sqrt"},
         {"pd_op.rsqrt", "rsqrt"},     {"pd_op.tanh", "tanh"},
         {"pd_op.abs", "abs"},         {"pd_op.neg", "negate"},
-        {"pd_op.log", "log"}};
+        {"pd_op.log", "log"},        {"pd_op.floor", "floor"}};
     auto unary = kUnary.find(name);
     if (unary != kUnary.end()) {
       std::string x;
@@ -1412,6 +1412,70 @@ inline bool EmitOp(Emitter* e, pir::Operation* op, std::string* error) {
     const std::string denominator =
         EmitBinary(e, "add", one, dims, exponent, dims, dims);
     finish(EmitBinary(e, "divide", one, dims, denominator, dims, dims));
+    return true;
+  }
+
+  // scale(x) = x * scale + bias, with the bias either before or after the
+  // multiply (bias_after_scale attribute). The per-op kernel does the same.
+  if (name == "pd_op.scale") {
+    std::string x;
+    std::vector<int64_t> dims;
+    if (!operand(0, &x, &dims)) {
+      *error = name + ": operand is not an emitted value";
+      return false;
+    }
+    if (dims != out_dims) {
+      *error = name + ": changes the shape";
+      return false;
+    }
+    // Paddle 3.x carries the factor as a one-element tensor operand (a
+    // pd_op.full constant) and the bias as an attribute.
+    double factor = 1.0;
+    if (op->num_operands() > 1) {
+      if (!ConstantScalarValue(op->operand_source(1), &factor)) {
+        *error = name + ": scale factor is not a compile-time constant";
+        return false;
+      }
+    } else if (!AttrFloat(op, "scale", 1.0, &factor)) {
+      *error = name + ": scale factor is neither an operand nor an attribute";
+      return false;
+    }
+    double bias = 0.0;
+    bool bias_after_scale = false;
+    if (!AttrFloat(op, "bias", 0.0, &bias) ||
+        !AttrBool(op, "bias_after_scale", &bias_after_scale)) {
+      *error = name + ": unsupported scale attributes";
+      return false;
+    }
+    const std::string type = pxla::TensorType(out_dims, e->elem().c_str());
+    auto splat = [&](double value) {
+      std::ostringstream text;
+      text.precision(9);
+      text << value;
+      if (text.str().find_first_of(".eE") == std::string::npos) {
+        text << ".0";
+      }
+      const std::string name_out = e->New();
+      e->body += "    " + name_out + " = stablehlo.constant dense<" +
+                 text.str() + "> : " + type + "\n";
+      return name_out;
+    };
+    std::string value = x;
+    if (factor != 1.0) {
+      value = EmitBinary(e, "multiply", value, dims, splat(factor), out_dims,
+                         out_dims);
+    }
+    if (bias != 0.0) {
+      value = EmitBinary(e, "add", value, dims, splat(bias), out_dims,
+                         out_dims);
+    }
+    if (!bias_after_scale) {
+      // x * (scale + bias) is not the same as (x * scale) + bias; Paddle's
+      // pre-multiply bias means x * scale + bias * scale.
+      *error = name + ": bias before scale is not supported";
+      return false;
+    }
+    finish(value);
     return true;
   }
 

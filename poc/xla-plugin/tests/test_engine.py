@@ -161,6 +161,8 @@ CASES = {
         "kind": "avg_pool_exclusive",
         "fused_only": True,
     },
+    # scale (x*2 + 0.5) and floor in one region.
+    "scale_floor": {"x": [4, 6], "kind": "scale_floor"},
     # sum over axis 1 with keepdim: same reduce machinery as mean, no divide.
     "sum": {
         "x": [2, 4, 6],
@@ -220,6 +222,8 @@ def build_program(case):
             )
         elif shapes.get("kind") == "avg_pool_exclusive":
             out = paddle.nn.functional.avg_pool2d(x, 2, 2, padding=1)
+        elif shapes.get("kind") == "scale_floor":
+            out = relu(paddle.scale(paddle.floor(x), 2.0, 0.5))
         elif shapes.get("kind") == "sum":
             out = relu(paddle.sum(x, axis=[1], keepdim=True))
         elif shapes.get("kind") == "conv2d":
@@ -385,6 +389,8 @@ def expected_output(case, feed):
             ones, (2, 2), (2, 3)
         )[:, :, ::2, ::2].sum(axis=(-2, -1))
         return [sums / counts]
+    if kind == "scale_floor":
+        return [np.maximum(np.floor(feed["x"]) * 2.0 + 0.5, 0)]
     if kind == "sum":
         return [np.maximum(feed["x"].sum(axis=1, keepdims=True), 0)]
     if kind == "conv2d":
