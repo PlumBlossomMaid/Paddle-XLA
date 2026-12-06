@@ -1203,3 +1203,9 @@ batch 4×16×16、f32，同一份权重跑两条路径（稳态 20 次迭代）�
 `EmitReduce` 增加了 `reduce_op` / `init_literal` 两个参数，`pd_op.max` / `pd_op.min` 复用同一条
 逐轴 reduce 路径（`maximum` 配 `-3.4028235e+38`、`minimum` 配 `+3.4028235e+38`，同样避开 inf）。
 用例 `reduce_max`（axis=-1 + relu）。`tests/test_engine.py` **47 passed**，本地 CI **69 passed, 1 skipped**。
+
+## 2026-12-06（七）erf / sin / cos
+
+`pd_op.sin` / `pd_op.cos` 是改名表（`stablehlo.sine` / `cosine`）；`pd_op.erf` 只有 chlo 方言，
+且必须写完整的 `: T -> T`（只写 `: T` 报 `expected '->'`，和 gelu 里那条同一个坑）。
+用例 `erf_trig`：`erf(sin(x) + cos(x))`。`tests/test_engine.py` **49 passed**，本地 CI **71 passed, 1 skipped**。

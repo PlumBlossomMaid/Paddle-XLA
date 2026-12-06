@@ -161,6 +161,8 @@ CASES = {
         "kind": "avg_pool_exclusive",
         "fused_only": True,
     },
+    # erf/sin/cos: erf is chlo-only, sin/cos are direct renames.
+    "erf_trig": {"x": [4, 6], "kind": "erf_trig"},
     # reduce max over the last axis (same reduce path as mean, init -FLT_MAX).
     "reduce_max": {"x": [2, 4, 6], "kind": "reduce_max", "fused_only": True},
     # where(greater_than(x, y), x, y*0.5) + relu: compare produces i1 inside
@@ -227,6 +229,9 @@ def build_program(case):
             )
         elif shapes.get("kind") == "avg_pool_exclusive":
             out = paddle.nn.functional.avg_pool2d(x, 2, 2, padding=1)
+        elif shapes.get("kind") == "erf_trig":
+            trig = paddle.sin(x) + paddle.cos(x)
+            out = paddle.erf(trig)
         elif shapes.get("kind") == "reduce_max":
             out = relu(paddle.max(x, axis=-1))
         elif shapes.get("kind") == "where":
@@ -400,6 +405,9 @@ def expected_output(case, feed):
             ones, (2, 2), (2, 3)
         )[:, :, ::2, ::2].sum(axis=(-2, -1))
         return [sums / counts]
+    if kind == "erf_trig":
+        trig = np.sin(feed["x"]) + np.cos(feed["x"])
+        return [_erf(trig)]
     if kind == "reduce_max":
         return [np.maximum(feed["x"].max(axis=-1), 0)]
     if kind == "where":

@@ -1488,7 +1488,8 @@ inline bool EmitOp(Emitter* e, pir::Operation* op, std::string* error) {
         {"pd_op.exp", "exponential"}, {"pd_op.sqrt", "sqrt"},
         {"pd_op.rsqrt", "rsqrt"},     {"pd_op.tanh", "tanh"},
         {"pd_op.abs", "abs"},         {"pd_op.neg", "negate"},
-        {"pd_op.log", "log"},        {"pd_op.floor", "floor"}};
+        {"pd_op.log", "log"},        {"pd_op.floor", "floor"},
+        {"pd_op.sin", "sine"},       {"pd_op.cos", "cosine"}};
     auto unary = kUnary.find(name);
     if (unary != kUnary.end()) {
       std::string x;
@@ -1547,6 +1548,26 @@ inline bool EmitOp(Emitter* e, pir::Operation* op, std::string* error) {
     const std::string denominator =
         EmitBinary(e, "add", one, dims, exponent, dims, dims);
     finish(EmitBinary(e, "divide", one, dims, denominator, dims, dims));
+    return true;
+  }
+
+  // erf lives only in the chlo dialect, and its syntax requires the result
+  // type (the same reason the gelu emitter writes it out).
+  if (name == "pd_op.erf") {
+    std::string x;
+    std::vector<int64_t> dims;
+    if (!operand(0, &x, &dims)) {
+      *error = name + ": operand is not an emitted value";
+      return false;
+    }
+    if (dims != out_dims) {
+      *error = name + ": changes the shape";
+      return false;
+    }
+    e->body += "    " + out_name + " = chlo.erf " + x + " : " +
+               pxla::TensorType(out_dims, e->elem().c_str()) + " -> " +
+               pxla::TensorType(out_dims, e->elem().c_str()) + "\n";
+    finish(out_name);
     return true;
   }
 
