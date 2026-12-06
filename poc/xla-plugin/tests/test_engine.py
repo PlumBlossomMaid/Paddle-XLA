@@ -20,6 +20,16 @@ from device_utils import num_devices
 
 _erf = np.vectorize(math.erf)
 
+
+def _conv2d_np(x, w, stride, pad_h, pad_w):
+    """Reference conv with channel-first layout; the kernel dims come last."""
+    xp = np.pad(x, ((0, 0), (0, 0), (pad_h, pad_h), (pad_w, pad_w)))
+    win = np.lib.stride_tricks.sliding_window_view(
+        xp, w.shape[2:], axis=(2, 3)
+    )[:, :, :: stride[0], :: stride[1]]
+    return np.einsum("nchwuv,ocuv->nohw", win, w)
+
+
 PASSES = ",".join(
     [
         "tpu_op_marker_pass",
@@ -116,6 +126,21 @@ CASES = {
     "split": {"x": [2, 6], "kind": "split", "fused_only": True},
     # mean over the last axis, then relu.
     "mean": {"x": [2, 4, 6], "kind": "mean", "fused_only": True},
+    # conv2d + bias + relu: the filter is a graph input, not a constant.
+    "conv2d": {
+        "x": [2, 3, 8, 8],
+        "w": [4, 3, 3, 3],
+        "b": [4],
+        "kind": "conv2d",
+    },
+    # conv1d is pd_op.conv2d with a trailing 1 spatial dim; stride 2 + pad 1.
+    "conv1d": {
+        "x": [2, 4, 16],
+        "w": [6, 4, 3],
+        "kind": "conv1d",
+    },
+    # divide was emitted but missing from the marker whitelist.
+    "divide": {"x": [4, 6], "y": [4, 6], "kind": "divide"},
     # mean with keepdim, so the reduced axis comes back via a reshape.
     "mean_keepdim": {
         "x": [2, 4, 6],
@@ -157,6 +182,26 @@ def build_program(case):
             out = relu(paddle.add(paddle.matmul(hidden, w2), b2))
         elif shapes.get("kind") == "sigmoid":
             out = relu(paddle.nn.functional.sigmoid(x))
+        elif shapes.get("kind") == "conv2d":
+            w = paddle.static.data("w", shapes["w"], "float32")
+            b = paddle.static.data("b", shapes["b"], "float32")
+            conv = paddle.nn.functional.conv2d(x, w, padding=1)
+            out = relu(paddle.add(conv, paddle.reshape(b, [1, -1, 1, 1])))
+        elif shapes.get("kind") == "conv1d":
+            # conv1d lowers to pd_op.conv2d with a trailing 1 spatial dim;
+            # calling conv1d directly inserts an `assign` on the weight, which
+            # the TPU kernels do not cover.
+            w = paddle.static.data("w", shapes["w"], "float32")
+            conv = paddle.nn.functional.conv2d(
+                x.unsqueeze(-1),
+                w.unsqueeze(-1),
+                stride=[2, 1],
+                padding=[1, 0],
+            )
+            out = relu(conv.squeeze(-1))
+        elif shapes.get("kind") == "divide":
+            y = paddle.static.data("y", shapes["y"], "float32")
+            out = relu(paddle.divide(x, paddle.abs(y) + 0.5))
         elif shapes.get("kind") == "expand":
             out = relu(paddle.expand(x, shape=[4, 6]))
         elif shapes.get("kind") == "elementwise":
@@ -278,6 +323,16 @@ def expected_output(case, feed):
         return [np.maximum(feed["x"].mean(axis=-1), 0)]
     if kind == "mean_keepdim":
         return [np.maximum(feed["x"].mean(axis=1, keepdims=True), 0)]
+    if kind == "conv2d":
+        conv = _conv2d_np(feed["x"], feed["w"], (1, 1), 1, 1)
+        return [np.maximum(conv + feed["b"].reshape(1, -1, 1, 1), 0)]
+    if kind == "conv1d":
+        conv = _conv2d_np(
+            feed["x"][:, :, :, None], feed["w"][:, :, :, None], (2, 1), 1, 0
+        )
+        return [np.maximum(conv[:, :, :, 0], 0)]
+    if kind == "divide":
+        return [np.maximum(feed["x"] / (np.abs(feed["y"]) + 0.5), 0)]
     if kind == "cast_in":
         return [np.maximum(feed["x"], 0).astype("float32")]
     if kind == "cast_out":

@@ -68,7 +68,8 @@ bool IsSupportedName(const std::string &name) {
          name == "pd_op.exp" || name == "pd_op.sqrt" ||
          name == "pd_op.rsqrt" || name == "pd_op.tanh" ||
          name == "pd_op.abs" || name == "pd_op.neg" || name == "pd_op.log" ||
-         name == "pd_op.expand" || name == "pd_op.sigmoid";
+         name == "pd_op.expand" || name == "pd_op.sigmoid" ||
+         name == "pd_op.divide" || name == "pd_op.conv2d";
 }
 
 int ElemWidth(const pir::Type &type) {

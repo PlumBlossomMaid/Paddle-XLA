@@ -1099,3 +1099,30 @@ region）。权重作为 feed 传入，两条路径的上传成本一致。
 `MnistMLP` 套一层 `WithSoftmax` 之后参数名变成 `model.fc1.weight`，直接喂
 `{'fc1.weight': ...}` 会被静默跳过，准确率从 0.9448 掉到 0.10 却"跑得很正常"。
 正确顺序是先 `MnistMLP().set_state_dict(state)` 再包 wrapper。
+
+## 2026-12-06　conv 进融合区 + divide 白名单修复
+
+两件事：
+
+- **`pd_op.divide` 之前根本不会融合**。发射器早就支持它，但 `IsSupportedName()` 里漏了这个名字，
+  marker 永远标不到。补上后 `divide` 用例（`relu(x / (|y|+0.5))`，3 算子）与逐算子一致。
+- **conv 进 Custom Engine**。PIR 里 1-D/2-D 卷积都是 `pd_op.conv2d`：Conv1D 会自己补一个尾维
+  （`[N,C,L] -> [N,C,L,1]`），所以发射器只认一个名字即可。发射器做的映射与逐算子
+  `kernels/conv_kernel.cc` 完全一样：Paddle 的 `(O, C/groups, K...)` 过滤器布局要写成
+  `dim_numbers = [b, f, 0, 1]x[o, i, 0, 1]->[b, f, 0, 1]`，`paddings` 支持 per-dim / before-after
+  两种写法，`SAME` 用 `(out-1)*stride + effective - in` 反推，并且用 infermeta 的输出尺寸做交叉校验，
+  对不上就放弃融合。
+
+**坑（花了约二十分钟）：`stablehlo.convolution` 的 `precision_config` 必须每个操作数写一项。**
+只写一项（`[#stablehlo<precision HIGHEST>]`）能让 HLO 解析通过，但第二个操作数（权重）仍按默认精度，
+TPU 就把 f32 卷积降到 bf16：`conv+bias+relu` 相对 f32 numpy 最大误差 **3.7e-2**（约 1%），
+而单独的 conv 是 5.7e-6。写成两项
+`precision_config = [#stablehlo<precision HIGHEST>, #stablehlo<precision HIGHEST>]` 后立刻回到 1.9e-6。
+排查顺序值得记：先确认 conv 单独融合是准的，再把 bias 作为常量输入排除「引擎传参」嫌疑，
+最后才怀疑精度——而且 `precision` 这个旧拼写（matmul 用的那个）在 conv 上会解析失败
+（`expected attribute value`），卷积要用 `precision_config = [#stablehlo<precision ...>]`。
+
+用例：`conv2d`（conv+bias+relu，3 输入）、`conv1d`（`[N,C,L,1]` + stride 2 + pad 1）。
+`tests/test_engine.py` 39 passed；本地 `scripts/ci.sh --no-build` 全量 **61 passed, 1 skipped**，
+flake8 干净。conv1d 用例故意不用 `paddle.nn.functional.conv1d`：它内部会对权重插一个 `assign`，
+TPU 没有这个 kernel，测试里直接按 PIR 的形态调 `conv2d` + `unsqueeze/squeeze`。

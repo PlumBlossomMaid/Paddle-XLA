@@ -819,6 +819,195 @@ inline bool EmitMean(Emitter* e, pir::Operation* op, std::string* error) {
   return true;
 }
 
+inline bool AttrString(pir::Operation* op, const char* name, std::string* out) {
+  if (!op->HasAttribute(name)) {
+    return false;
+  }
+  auto attr = op->attribute(name);
+  if (auto str = attr.dyn_cast<pir::StrAttribute>()) {
+    *out = str.AsString();
+    return true;
+  }
+  return false;
+}
+
+inline const std::string& NameOf(Emitter* e, pir::Value value) {
+  static const std::string kEmpty;
+  auto it = e->names.find(value);
+  return it == e->names.end() ? kEmpty : it->second;
+}
+
+// Paddle stores paddings either one value per spatial dim (symmetric) or as
+// before/after pairs; the per-op kernel normalises them the same way.
+inline bool ConvPads(pir::Operation* op,
+                     const std::vector<int64_t>& in_dims,
+                     const std::vector<int64_t>& filter_dims,
+                     const std::vector<int64_t>& strides,
+                     const std::vector<int64_t>& dilations,
+                     std::vector<std::pair<int64_t, int64_t>>* pads,
+                     std::string* error) {
+  const size_t rank = strides.size();
+  std::string algorithm = "EXPLICIT";
+  AttrString(op, "padding_algorithm", &algorithm);
+  std::vector<int64_t> paddings;
+  if (!AttrIntArray(op, "paddings", &paddings)) {
+    paddings.clear();
+  }
+  pads->assign(rank, {0, 0});
+  if (algorithm == "VALID") {
+    return true;
+  }
+  if (algorithm == "SAME") {
+    for (size_t i = 0; i < rank; ++i) {
+      const int64_t in = in_dims[i + 2];
+      const int64_t kernel = filter_dims[i + 2];
+      const int64_t effective = dilations[i] * (kernel - 1) + 1;
+      const int64_t out = (in + strides[i] - 1) / strides[i];
+      const int64_t total = (out - 1) * strides[i] + effective - in;
+      const int64_t before = total > 0 ? total / 2 : 0;
+      (*pads)[i] = {before, total > 0 ? total - before : 0};
+    }
+    return true;
+  }
+  if (algorithm != "EXPLICIT") {
+    *error = "pd_op.conv2d: unknown padding_algorithm " + algorithm;
+    return false;
+  }
+  if (paddings.size() == rank) {
+    for (size_t i = 0; i < rank; ++i) {
+      (*pads)[i] = {paddings[i], paddings[i]};
+    }
+    return true;
+  }
+  if (paddings.size() == 2 * rank) {
+    for (size_t i = 0; i < rank; ++i) {
+      (*pads)[i] = {paddings[2 * i], paddings[2 * i + 1]};
+    }
+    return true;
+  }
+  *error = "pd_op.conv2d: unsupported paddings size";
+  return false;
+}
+
+// pd_op.conv2d covers 1-D (NCL, i.e. NCHW with a trailing 1) and 2-D (NCHW)
+// channel-first convolution; the per-op kernel lowers both the same way.
+inline bool EmitConv(Emitter* e, pir::Operation* op, std::string* error) {
+  const std::string name = op->name();
+  std::vector<int64_t> out_dims;
+  std::string elem;
+  if (op->num_results() != 1 || op->num_operands() < 2 ||
+      !ValueInfo(op->result(0), &out_dims, &elem) || elem != e->elem()) {
+    *error = name + ": unsupported result type";
+    return false;
+  }
+  pir::Value input = op->operand_source(0);
+  pir::Value filter = op->operand_source(1);
+  const std::string& x = NameOf(e, input);
+  const std::string& w = NameOf(e, filter);
+  std::vector<int64_t> in_dims;
+  std::vector<int64_t> filter_dims;
+  std::string in_elem;
+  std::string filter_elem;
+  if (x.empty() || !ValueInfo(input, &in_dims, &in_elem) ||
+      in_elem != e->elem()) {
+    *error = name + ": input is not an emitted value";
+    return false;
+  }
+  if (w.empty() || !ValueInfo(filter, &filter_dims, &filter_elem) ||
+      filter_elem != e->elem()) {
+    *error = name + ": filter is not an emitted value";
+    return false;
+  }
+  const size_t rank = in_dims.size() - 2;
+  if ((rank != 1 && rank != 2) || out_dims.size() != in_dims.size() ||
+      filter_dims.size() != in_dims.size()) {
+    *error = name + ": only 1-D and 2-D convolutions are supported";
+    return false;
+  }
+  std::vector<int64_t> strides;
+  std::vector<int64_t> dilations;
+  int64_t groups = 1;
+  std::string data_format;
+  if (!AttrIntArray(op, "strides", &strides) ||
+      !AttrIntArray(op, "dilations", &dilations) ||
+      !AttrInt(op, "groups", 1, &groups) ||
+      !AttrString(op, "data_format", &data_format)) {
+    *error = name + ": missing convolution attributes";
+    return false;
+  }
+  if (data_format != "NCHW" && data_format != "NCL") {
+    *error = name + ": only channel-first layouts are supported";
+    return false;
+  }
+  if (strides.size() != rank || dilations.size() != rank || groups < 1 ||
+      in_dims[1] != filter_dims[1] * groups || out_dims[1] != filter_dims[0]) {
+    *error = name + ": channel/group/stride mismatch";
+    return false;
+  }
+  std::vector<std::pair<int64_t, int64_t>> pads;
+  if (!ConvPads(op, in_dims, filter_dims, strides, dilations, &pads, error)) {
+    return false;
+  }
+  for (size_t i = 0; i < rank; ++i) {
+    const int64_t effective = dilations[i] * (filter_dims[i + 2] - 1) + 1;
+    const int64_t covered = in_dims[i + 2] + pads[i].first + pads[i].second -
+                            effective;
+    const int64_t expected = covered < 0 ? 0 : covered / strides[i] + 1;
+    if (expected != out_dims[i + 2]) {
+      *error = name + ": computed output size does not match infermeta";
+      return false;
+    }
+  }
+
+  auto join = [](const std::vector<int64_t>& values) {
+    std::string text;
+    for (size_t i = 0; i < values.size(); ++i) {
+      if (i != 0) {
+        text += ", ";
+      }
+      text += std::to_string(values[i]);
+    }
+    return text;
+  };
+
+  // Paddle's filter layout is (O, C/groups, K...) while StableHLO expects
+  // (spatial..., input feature, output feature) — the same mapping the per-op
+  // conv kernel uses.
+  std::string dims_lhs = "[b, f";
+  std::string dims_rhs = "[o, i";
+  std::string dims_out = "[b, f";
+  std::string pad_text;
+  for (size_t i = 0; i < rank; ++i) {
+    dims_lhs += ", " + std::to_string(i);
+    dims_rhs += ", " + std::to_string(i);
+    dims_out += ", " + std::to_string(i);
+    if (i != 0) {
+      pad_text += ", ";
+    }
+    pad_text += "[" + std::to_string(pads[i].first) + ", " +
+                std::to_string(pads[i].second) + "]";
+  }
+  dims_lhs += "]";
+  dims_rhs += "]";
+  dims_out += "]";
+  const std::string in_type = pxla::TensorType(in_dims, e->elem().c_str());
+  const std::string filter_type =
+      pxla::TensorType(filter_dims, e->elem().c_str());
+  const std::string out_type = pxla::TensorType(out_dims, e->elem().c_str());
+  std::vector<int64_t> ones(rank, 1);
+  const std::string out = e->New();
+  e->body += "    " + out + " = stablehlo.convolution(" + x + ", " + w +
+             ") dim_numbers = " + dims_lhs + "x" + dims_rhs + "->" + dims_out +
+             ", window = {stride = [" + join(strides) + "], pad = [" +
+             pad_text + "], lhs_dilate = [" + join(ones) + "], rhs_dilate = [" +
+             join(dilations) + "]} {batch_group_count = 1 : i64, "
+             "feature_group_count = " +
+             std::to_string(groups) + " : i64, precision_config = [#stablehlo<precision HIGHEST>, #stablehlo<precision HIGHEST>]} : (" + in_type + ", " +
+             filter_type + ") -> " + out_type + "\n";
+  e->names[op->result(0)] = out;
+  return true;
+}
+
 // Emits one op; returns false with a message the caller can log before it
 // falls back to per-op kernels.
 inline bool EmitOp(Emitter* e, pir::Operation* op, std::string* error) {
@@ -828,6 +1017,9 @@ inline bool EmitOp(Emitter* e, pir::Operation* op, std::string* error) {
   }
   if (name == "pd_op.split") {
     return EmitSplit(e, op, error);
+  }
+  if (name == "pd_op.conv2d") {
+    return EmitConv(e, op, error);
   }
   if (name == "pd_op.mean") {
     return EmitMean(e, op, error);
