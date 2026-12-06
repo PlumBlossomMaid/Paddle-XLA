@@ -1209,3 +1209,19 @@ batch 4×16×16、f32，同一份权重跑两条路径（稳态 20 次迭代）�
 `pd_op.sin` / `pd_op.cos` 是改名表（`stablehlo.sine` / `cosine`）；`pd_op.erf` 只有 chlo 方言，
 且必须写完整的 `: T -> T`（只写 `: T` 报 `expected '->'`，和 gelu 里那条同一个坑）。
 用例 `erf_trig`：`erf(sin(x) + cos(x))`。`tests/test_engine.py` **49 passed**，本地 CI **71 passed, 1 skipped**。
+
+## 2026-12-06（八）argmax 尝试未成，按计划回滚
+
+目标是 `pd_op.argmax` = iota + 双结果 reduce（携带 (value, index)，相等时取小 index）。
+发射器写完、编译通过，但 PJRT 解析失败：
+
+```
+-:34:16: error: expected non-function type
+```
+
+即这个 StableHLO v1.21 构建不接受 `%r:2 = "stablehlo.reduce"(%x, %idx, %init_v, %init_i) ... -> (T, TI)`
+这种**变参 reduce** 的写法。用 `%r#1` 取第二个结果的路径已经写进发射器，但既然解析不过就整体回滚
+（`git checkout` 三个文件，主分支保持 49 passed）。
+
+下次可以试的两条路：① 把 reduce 的返回值改成 tuple（`"stablehlo.return"` 交一个 tuple，
+外面用 `stablehlo.get_tuple_element`）；② 直接用 `chlo.top_k` 拿 top-1 index，再 reshape。
