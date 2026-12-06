@@ -139,6 +139,34 @@ CASES = {
         "w": [6, 4, 3],
         "kind": "conv1d",
     },
+    # max pooling (2x2/2) after a conv: the classic CNN block. No per-op pool
+    # kernel exists, so this case is fusion-only.
+    "max_pool": {
+        "x": [2, 3, 8, 8],
+        "w": [4, 3, 3, 3],
+        "kind": "max_pool",
+        "fused_only": True,
+    },
+    # avg pooling with exclusive=False divides by the kernel size; with
+    # exclusive=True it divides by the in-bounds element count.
+    "avg_pool": {
+        "x": [2, 3, 8, 8],
+        "kind": "avg_pool",
+        "fused_only": True,
+    },
+    # avg pooling with the default exclusive=True: divide by the count of
+    # in-bounds elements, which the emitter builds as a second reduce_window.
+    "avg_pool_exclusive": {
+        "x": [2, 3, 8, 8],
+        "kind": "avg_pool_exclusive",
+        "fused_only": True,
+    },
+    # sum over axis 1 with keepdim: same reduce machinery as mean, no divide.
+    "sum": {
+        "x": [2, 4, 6],
+        "kind": "sum",
+        "fused_only": True,
+    },
     # divide was emitted but missing from the marker whitelist.
     "divide": {"x": [4, 6], "y": [4, 6], "kind": "divide"},
     # mean with keepdim, so the reduced axis comes back via a reshape.
@@ -182,6 +210,18 @@ def build_program(case):
             out = relu(paddle.add(paddle.matmul(hidden, w2), b2))
         elif shapes.get("kind") == "sigmoid":
             out = relu(paddle.nn.functional.sigmoid(x))
+        elif shapes.get("kind") == "max_pool":
+            w = paddle.static.data("w", shapes["w"], "float32")
+            conv = paddle.nn.functional.conv2d(x, w, padding=1)
+            out = paddle.nn.functional.max_pool2d(conv, 2, 2)
+        elif shapes.get("kind") == "avg_pool":
+            out = paddle.nn.functional.avg_pool2d(
+                x, 2, 2, padding=1, exclusive=False
+            )
+        elif shapes.get("kind") == "avg_pool_exclusive":
+            out = paddle.nn.functional.avg_pool2d(x, 2, 2, padding=1)
+        elif shapes.get("kind") == "sum":
+            out = relu(paddle.sum(x, axis=[1], keepdim=True))
         elif shapes.get("kind") == "conv2d":
             w = paddle.static.data("w", shapes["w"], "float32")
             b = paddle.static.data("b", shapes["b"], "float32")
@@ -323,6 +363,30 @@ def expected_output(case, feed):
         return [np.maximum(feed["x"].mean(axis=-1), 0)]
     if kind == "mean_keepdim":
         return [np.maximum(feed["x"].mean(axis=1, keepdims=True), 0)]
+    if kind == "max_pool":
+        conv = _conv2d_np(feed["x"], feed["w"], (1, 1), 1, 1)
+        win = np.lib.stride_tricks.sliding_window_view(conv, (2, 2), (2, 3))
+        pooled = win[:, :, ::2, ::2].max(axis=(-2, -1))
+        return [pooled]
+    if kind == "avg_pool":
+        pad = np.pad(feed["x"], ((0, 0), (0, 0), (1, 1), (1, 1)))
+        win = np.lib.stride_tricks.sliding_window_view(pad, (2, 2), (2, 3))
+        pooled = win[:, :, ::2, ::2].mean(axis=(-2, -1))
+        return [pooled]
+    if kind == "avg_pool_exclusive":
+        pad = np.pad(feed["x"], ((0, 0), (0, 0), (1, 1), (1, 1)))
+        ones = np.pad(
+            np.ones_like(feed["x"]), ((0, 0), (0, 0), (1, 1), (1, 1))
+        )
+        sums = np.lib.stride_tricks.sliding_window_view(
+            pad, (2, 2), (2, 3)
+        )[:, :, ::2, ::2].sum(axis=(-2, -1))
+        counts = np.lib.stride_tricks.sliding_window_view(
+            ones, (2, 2), (2, 3)
+        )[:, :, ::2, ::2].sum(axis=(-2, -1))
+        return [sums / counts]
+    if kind == "sum":
+        return [np.maximum(feed["x"].sum(axis=1, keepdims=True), 0)]
     if kind == "conv2d":
         conv = _conv2d_np(feed["x"], feed["w"], (1, 1), 1, 1)
         return [np.maximum(conv + feed["b"].reshape(1, -1, 1, 1), 0)]

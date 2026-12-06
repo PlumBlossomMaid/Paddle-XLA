@@ -1126,3 +1126,27 @@ TPU 就把 f32 卷积降到 bf16：`conv+bias+relu` 相对 f32 numpy 最大误�
 `tests/test_engine.py` 39 passed；本地 `scripts/ci.sh --no-build` 全量 **61 passed, 1 skipped**，
 flake8 干净。conv1d 用例故意不用 `paddle.nn.functional.conv1d`：它内部会对权重插一个 `assign`，
 TPU 没有这个 kernel，测试里直接按 PIR 的形态调 `conv2d` + `unsqueeze/squeeze`。
+
+## 2026-12-06（二）sum 与 pool2d 发射器
+
+- **`pd_op.sum`**：与 mean 共用一套 reduce（`EmitMean` 改名 `EmitReduce(e, op, error, average)`），
+  差别只是最后除不除元素数。轴同样是第二个操作数（`full_int_array` 常量），`keepdim` 走 reshape。
+  用例 `sum`（axis=1 + keepdim + relu）。
+- **`pd_op.pool2d`**：1-D（rank 3）/2-D（rank 4）channel-first，用 `stablehlo.reduce_window`：
+  - 窗口/步长只作用在空间两维，`base_dilations`/`window_dilations` 全 1；
+  - max 用 `maximum` + 初值 `-3.4028235e+38`（-FLT_MAX，避开 inf 语义）；avg 用 `add` + 初值 0；
+  - avg 的分母两种：`exclusive=False` 除 kernel 元素数（splat 常量）；
+    `exclusive=True`（Paddle 默认）再跑一次 `reduce_window(add)` 作用在常量 1 张量上，
+    得到"窗口内有效元素个数"再相除——这样带 padding 的边缘窗口自动正确；
+  - `adaptive`/`ceil_mode` 明确拒绝（返回 false → 整段退回逐算子），`global_pooling` 直接把
+    ksize 取成输入空间尺寸。
+  - 与 conv 一样用 infermeta 的输出尺寸交叉校验，算不出来就不融合。
+
+用例：`max_pool`（conv → maxpool 2x2/2，一个 region）、`avg_pool`（exclusive=False，pad 1）、
+`avg_pool_exclusive`（默认 exclusive=True，边缘窗口按有效元素数平均）。三者都没有逐算子 pool
+kernel，所以是 fusion-only、只与 numpy 比对。`tests/test_engine.py` 43 passed，
+本地 CI 全量 **65 passed, 1 skipped**。
+
+小坑：`EmitPool` 里的 `AttrString`/`NameOf` 定义在 conv 发射器旁边（文件后半段），
+pool 放在前面就得先写前向声明，否则编译期 `not declared in this scope`；
+`AttrString` 的返回值用了 `(void)` 消掉 `-Wunused-result`。

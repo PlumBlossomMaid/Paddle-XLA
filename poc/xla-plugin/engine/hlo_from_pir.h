@@ -725,9 +725,225 @@ inline bool EmitSplit(Emitter* e, pir::Operation* op, std::string* error) {
   return true;
 }
 
-// pd_op.mean reduces over `axis` (all axes when the attribute is empty) and
-// optionally keeps the reduced dimensions.
-inline bool EmitMean(Emitter* e, pir::Operation* op, std::string* error) {
+// Defined with the conv emitter below; pooling needs them earlier.
+inline bool AttrString(pir::Operation* op, const char* name, std::string* out);
+inline const std::string& NameOf(Emitter* e, pir::Value value);
+
+// One reduce_window over the spatial axes; used by max/avg pooling.
+inline std::string EmitReduceWindow(Emitter* e,
+                                    const std::string& value,
+                                    const std::vector<int64_t>& dims,
+                                    const std::vector<int64_t>& window,
+                                    const std::vector<int64_t>& strides,
+                                    const std::vector<std::pair<int64_t, int64_t>>& pads,
+                                    const char* op,
+                                    const char* init_literal) {
+  const int rank = static_cast<int>(dims.size());
+  std::string wd;
+  std::string ws;
+  std::string pad_rows;
+  for (int i = 0; i < rank; ++i) {
+    if (i != 0) {
+      wd += ", ";
+      ws += ", ";
+    }
+    if (i < 2) {
+      wd += "1";
+      ws += "1";
+    } else {
+      wd += std::to_string(window[i - 2]);
+      ws += std::to_string(strides[i - 2]);
+    }
+    if (i != 0) {
+      pad_rows += ", ";
+    }
+    if (i < 2) {
+      pad_rows += "[0, 0]";
+    } else {
+      pad_rows += "[" + std::to_string(pads[i - 2].first) + ", " +
+                  std::to_string(pads[i - 2].second) + "]";
+    }
+  }
+  const std::string type = pxla::TensorType(dims, e->elem().c_str());
+  const std::string scalar = "tensor<" + e->elem() + ">";
+  const std::string init = e->New();
+  e->body += "    " + init + " = stablehlo.constant dense<" + init_literal +
+             "> : " + scalar + "\n";
+  const std::string out = e->New();
+  e->body += "    " + out + " = \"stablehlo.reduce_window\"(" + value + ", " +
+             init + ") ({\n";
+  e->body += "    ^bb0(%ra: " + scalar + ", %rb: " + scalar + "):\n";
+  e->body += "      %rr = stablehlo." + std::string(op) + " %ra, %rb : " +
+             scalar + "\n";
+  e->body += "      \"stablehlo.return\"(%rr) : (" + scalar + ") -> ()\n";
+  e->body += "    }) {window_dimensions = array<i64: " + wd +
+             ">, window_strides = array<i64: " + ws +
+             ">, base_dilations = array<i64: ";
+  for (int i = 0; i < rank; ++i) {
+    e->body += i == 0 ? "1" : ", 1";
+  }
+  e->body += ">, window_dilations = array<i64: ";
+  for (int i = 0; i < rank; ++i) {
+    e->body += i == 0 ? "1" : ", 1";
+  }
+  e->body += ">, padding = dense<[" + pad_rows + "]> : tensor<" +
+             std::to_string(rank) + "x2xi64>} : (" + type + ", " + scalar +
+             ") -> " + type + "\n";
+  return out;
+}
+
+// pd_op.pool2d covers 1-D (rank 3) and 2-D (rank 4) channel-first pooling.
+// Averaging uses reduce_window(add) plus a divisor: the kernel size when
+// `exclusive` is false, the number of in-bounds elements otherwise.
+inline bool EmitPool(Emitter* e, pir::Operation* op, std::string* error) {
+  const std::string name = op->name();
+  std::vector<int64_t> out_dims;
+  std::string elem;
+  if (op->num_results() != 1 || op->num_operands() < 1 ||
+      !ValueInfo(op->result(0), &out_dims, &elem) || elem != e->elem()) {
+    *error = name + ": unsupported result type";
+    return false;
+  }
+  pir::Value input = op->operand_source(0);
+  const std::string& x = NameOf(e, input);
+  std::vector<int64_t> in_dims;
+  std::string in_elem;
+  if (x.empty() || !ValueInfo(input, &in_dims, &in_elem) ||
+      in_elem != e->elem()) {
+    *error = name + ": input is not an emitted value";
+    return false;
+  }
+  const size_t rank = in_dims.size() - 2;
+  if ((rank != 1 && rank != 2) || out_dims.size() != in_dims.size()) {
+    *error = name + ": only 1-D and 2-D pooling is supported";
+    return false;
+  }
+  std::string pooling_type;
+  std::string data_format;
+  std::vector<int64_t> ksize;
+  std::vector<int64_t> strides;
+  std::vector<int64_t> paddings;
+  bool global_pooling = false;
+  bool ceil_mode = false;
+  bool adaptive = false;
+  bool exclusive = true;
+  if (!AttrString(op, "pooling_type", &pooling_type) ||
+      !AttrString(op, "data_format", &data_format) ||
+      !AttrIntArray(op, "ksize", &ksize) ||
+      !AttrIntArray(op, "strides", &strides) ||
+      !AttrBool(op, "global_pooling", &global_pooling) ||
+      !AttrBool(op, "ceil_mode", &ceil_mode) ||
+      !AttrBool(op, "adaptive", &adaptive) ||
+      !AttrBool(op, "exclusive", &exclusive)) {
+    *error = name + ": missing pooling attributes";
+    return false;
+  }
+  if (data_format != "NCHW" && data_format != "NCL") {
+    *error = name + ": only channel-first layouts are supported";
+    return false;
+  }
+  if (adaptive) {
+    *error = name + ": adaptive pooling is not supported";
+    return false;
+  }
+  if (ceil_mode) {
+    *error = name + ": ceil_mode is not supported";
+    return false;
+  }
+  if (ksize.size() != rank || strides.size() != rank) {
+    *error = name + ": ksize/strides rank mismatch";
+    return false;
+  }
+  if (global_pooling) {
+    for (size_t i = 0; i < rank; ++i) {
+      ksize[i] = in_dims[i + 2];
+      strides[i] = 1;
+    }
+  }
+  std::string algorithm = "EXPLICIT";
+  (void)AttrString(op, "padding_algorithm", &algorithm);
+  if (!AttrIntArray(op, "paddings", &paddings)) {
+    paddings.clear();
+  }
+  std::vector<std::pair<int64_t, int64_t>> pads(rank, {0, 0});
+  if (algorithm == "SAME") {
+    for (size_t i = 0; i < rank; ++i) {
+      const int64_t total =
+          (in_dims[i + 2] + strides[i] - 1) / strides[i] * strides[i] +
+          ksize[i] - in_dims[i + 2];
+      const int64_t before = total > 0 ? total / 2 : 0;
+      pads[i] = {before, total > 0 ? total - before : 0};
+    }
+  } else if (algorithm == "EXPLICIT") {
+    if (paddings.size() == rank) {
+      for (size_t i = 0; i < rank; ++i) {
+        pads[i] = {paddings[i], paddings[i]};
+      }
+    } else if (paddings.size() == 2 * rank) {
+      for (size_t i = 0; i < rank; ++i) {
+        pads[i] = {paddings[2 * i], paddings[2 * i + 1]};
+      }
+    } else if (!paddings.empty()) {
+      *error = name + ": unsupported paddings size";
+      return false;
+    }
+  }
+  for (size_t i = 0; i < rank; ++i) {
+    const int64_t covered = in_dims[i + 2] + pads[i].first + pads[i].second -
+                            ksize[i];
+    const int64_t expected = covered < 0 ? 0 : covered / strides[i] + 1;
+    if (expected != out_dims[i + 2]) {
+      *error = name + ": computed output size does not match infermeta";
+      return false;
+    }
+  }
+
+  const bool is_max = pooling_type == "max";
+  if (!is_max && pooling_type != "avg") {
+    *error = name + ": unsupported pooling_type " + pooling_type;
+    return false;
+  }
+  // -3.4028235e+38 is -FLT_MAX: a real value, so no inf semantics are needed.
+  const std::string window = EmitReduceWindow(
+      e, x, in_dims, ksize, strides, pads, is_max ? "maximum" : "add",
+      is_max ? "-3.4028235e+38" : "0.0");
+  if (is_max) {
+    e->names[op->result(0)] = window;
+    return true;
+  }
+  const std::string type = pxla::TensorType(out_dims, e->elem().c_str());
+  std::string divisor;
+  if (exclusive) {
+    // Count the in-bounds elements per window: the same reduce_window over a
+    // constant 1 tensor, then divide by that count (already out_dims-shaped).
+    const std::string ones = e->New();
+    e->body += "    " + ones + " = stablehlo.constant dense<1.0> : " +
+               pxla::TensorType(in_dims, e->elem().c_str()) + "\n";
+    divisor = EmitReduceWindow(e, ones, in_dims, ksize, strides, pads, "add",
+                               "0.0");
+  } else {
+    std::ostringstream kernel_text;
+    kernel_text.precision(9);
+    kernel_text << static_cast<double>(ksize[0] * (rank == 2 ? ksize[1] : 1))
+                << ".0";
+    divisor = e->New();
+    e->body += "    " + divisor + " = stablehlo.constant dense<" +
+               kernel_text.str() + "> : " + type + "\n";
+  }
+  const std::string out = e->New();
+  e->body += "    " + out + " = stablehlo.divide " + window + ", " + divisor +
+             " : " + type + "\n";
+  e->names[op->result(0)] = out;
+  return true;
+}
+
+// pd_op.mean / pd_op.sum reduce over `axis` (all axes when the attribute is
+// empty) and optionally keep the reduced dimensions. `average` divides the
+// total by the element count, which is the only difference between the two.
+inline bool EmitReduce(Emitter* e,
+                       pir::Operation* op,
+                       std::string* error,
+                       bool average) {
   const std::string name = op->name();
   std::string x;
   std::vector<int64_t> dims;
@@ -801,6 +1017,10 @@ inline bool EmitMean(Emitter* e, pir::Operation* op, std::string* error) {
                pxla::TensorType(current, e->elem().c_str()) + ") -> " +
                pxla::TensorType(out_dims, e->elem().c_str()) + "\n";
     value = reshaped;
+  }
+  if (!average) {
+    e->names[op->result(0)] = value;
+    return true;
   }
   std::ostringstream count_text;
   count_text.precision(9);
@@ -1021,8 +1241,14 @@ inline bool EmitOp(Emitter* e, pir::Operation* op, std::string* error) {
   if (name == "pd_op.conv2d") {
     return EmitConv(e, op, error);
   }
+  if (name == "pd_op.pool2d") {
+    return EmitPool(e, op, error);
+  }
   if (name == "pd_op.mean") {
-    return EmitMean(e, op, error);
+    return EmitReduce(e, op, error, /*average=*/true);
+  }
+  if (name == "pd_op.sum") {
+    return EmitReduce(e, op, error, /*average=*/false);
   }
   const size_t num_results = op->num_results();
   if (num_results != 1) {
